@@ -8,7 +8,7 @@
  * combined test run (see pool=forks worker notes).
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from "vitest";
 import {
   render,
   screen,
@@ -1477,24 +1477,29 @@ describe("DetailedSummarySection — jumping between sections", () => {
     });
   }
 
+  let scrollIntoView: MockInstance<Element["scrollIntoView"]>;
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockWsLastEvent.current = null;
     resetFileAiActions();
+    scrollIntoView = vi
+      .spyOn(Element.prototype, "scrollIntoView")
+      .mockImplementation(() => {});
   });
 
   afterEach(() => {
     cleanup();
-    vi.restoreAllMocks();
+    // Not vi.restoreAllMocks(): it also strips the module mocks' default
+    // implementations, and the describes that run after this one rely on them.
+    scrollIntoView.mockRestore();
     if (realMatchMedia) Object.defineProperty(window, "matchMedia", realMatchMedia);
     else delete (window as Partial<Window>).matchMedia;
   });
 
   async function jumpOptions(): Promise<unknown> {
     vi.mocked(getDetailedSummary).mockResolvedValue(generatedResponse as never);
-    const scrollIntoView = vi
-      .spyOn(Element.prototype, "scrollIntoView")
-      .mockImplementation(() => {});
+    scrollIntoView.mockClear();
     const { container } = renderSection();
     fireEvent.click(await screen.findByRole("button", { name: /Expand/ }));
     const first = await waitFor(() => {
