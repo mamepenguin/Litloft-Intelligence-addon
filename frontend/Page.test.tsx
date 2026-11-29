@@ -883,6 +883,8 @@ describe("IntelligenceAskPage — page header and accent budget", () => {
    */
   it("puts a ?q= seed in the box, ready to send", async () => {
     searchQuery.current = "q=what did they decide";
+    const ask = vi.mocked(askQuestionStream);
+    ask.mockClear();
     try {
       render(<IntelligenceAskPage />);
       const textarea = (await screen.findByRole("textbox", {
@@ -891,16 +893,26 @@ describe("IntelligenceAskPage — page header and accent budget", () => {
 
       expect(textarea.value).toBe("what did they decide");
 
+      // The page asks the seed by itself once the status probe says Ask is
+      // available, and swaps the submit button for Close while it streams.
+      // Clicking before that settles races the probe, so the click waits
+      // for the answer and then asks again from the box.
+      await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+      expect(ask.mock.calls[0][0]).toBe("what did they decide");
       await act(async () => {
-        fireEvent.click(screen.getByTestId("ask-submit"));
+        streamState.current.push({ kind: "answer_chunk", delta: "an answer" });
+        streamState.current.push({ kind: "done" });
+        streamState.current.end();
       });
-      // The question is the first positional argument, and the assertion
-      // reads the last call: earlier tests in this file share the module
-      // mock, and `mock.calls[0]` would be whichever of them ran first
-      // under `--sequence.shuffle`.
-      const { askQuestionStream } = await import("@/addons/intelligence/api");
-      const calls = vi.mocked(askQuestionStream).mock.calls;
-      expect(calls[calls.length - 1][0]).toBe("what did they decide");
+      streamState.current = makeController();
+
+      const submit = await screen.findByTestId("ask-submit");
+      await waitFor(() => expect(submit).toBeEnabled());
+      await act(async () => {
+        fireEvent.click(submit);
+      });
+      expect(ask).toHaveBeenCalledTimes(2);
+      expect(ask.mock.calls[1][0]).toBe("what did they decide");
     } finally {
       searchQuery.current = "";
     }
