@@ -915,6 +915,7 @@ describe("IntelligenceAskPage — page header and accent budget", () => {
       expect(ask.mock.calls[1][0]).toBe("what did they decide");
     } finally {
       searchQuery.current = "";
+      window.sessionStorage.clear();
     }
   });
 
