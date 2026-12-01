@@ -302,20 +302,15 @@ class PickupWorker:
             if not viewers_here:
                 continue
 
-            all_lanes = [
-                lane
-                for _viewer_id, _watched, lanes in viewers_here
-                for lane in lanes
-                if lane.channel == channel
-            ]
-            accumulator = LaneAccumulator(
-                [lane.centroid for lane in all_lanes], channel=channel,
-            )
             try:
-                for block in iter_candidate_blocks(
-                    drive=drive, channel=channel, file_ids=live_ids,
-                ):
-                    accumulator.add_block(block)
+                await loop.run_in_executor(
+                    None,
+                    lambda c=channel, v=viewers_here:
+                        self._score_channel(
+                            drive, c, live_ids, v, freshness,
+                            scored_by_viewer, failed,
+                        ),
+                )
             except Exception:
                 # Abandon the whole sweep for this drive rather than
                 # build feeds from the channels that happened to load.
@@ -331,41 +326,16 @@ class PickupWorker:
                 )
                 return
 
-            if len(accumulator) == 0:
-                continue
-
-            offset = 0
-            for viewer_id, watched, lanes in viewers_here:
-                channel_lanes = [
-                    lane for lane in lanes if lane.channel == channel
-                ]
-                lane_numbers = range(offset, offset + len(channel_lanes))
-                offset += len(channel_lanes)
-                try:
-                    results = accumulator.finish(
-                        exclude_file_ids=watched,
-                        limit=_CANDIDATES_PER_LANE,
-                        freshness=freshness,
-                        lanes=lane_numbers,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Pickup: failed for drive=%s viewer=%s",
-                        drive, viewer_id,
-                    )
-                    failed.add(viewer_id)
-                    scored_by_viewer.pop(viewer_id, None)
-                    continue
-                scored = scored_by_viewer.setdefault(viewer_id, {})
-                for lane, hits in zip(channel_lanes, results, strict=True):
-                    scored[lane.cluster_id] = list(hits)
-
         # Nothing is stored until every channel has been read, so a block
         # failure leaves every viewer's previous feed and checkpoint
         # alone.
         for viewer_id, checkpoint in empty_feeds:
             try:
-                _store(drive, viewer_id, [], checkpoint)
+                await loop.run_in_executor(
+                    None,
+                    lambda v=viewer_id, c=checkpoint:
+                        _store(drive, v, [], c),
+                )
             except Exception:
                 logger.exception(
                     "Pickup: failed for drive=%s viewer=%s", drive, viewer_id,
@@ -387,6 +357,66 @@ class PickupWorker:
                 logger.exception(
                     "Pickup: failed for drive=%s viewer=%s", drive, viewer_id,
                 )
+
+    def _score_channel(
+        self,
+        drive: str,
+        channel: str,
+        live_ids: set[str],
+        viewers: list[tuple[str, set[str], list]],
+        freshness: dict[str, float],
+        scored_by_viewer: dict[str, dict[str, list[tuple[str, float]]]],
+        failed: set[str],
+    ) -> None:
+        """Stream one channel's blocks and score every viewer on it.
+
+        Runs in the executor because the block reader does synchronous
+        database work. A block read failure propagates so the caller can
+        abandon the sweep; one viewer's scoring failure is recorded and
+        skipped.
+        """
+        all_lanes = [
+            lane
+            for _viewer_id, _watched, lanes in viewers
+            for lane in lanes
+            if lane.channel == channel
+        ]
+        accumulator = LaneAccumulator(
+            [lane.centroid for lane in all_lanes], channel=channel,
+        )
+        for block in iter_candidate_blocks(
+            drive=drive, channel=channel, file_ids=live_ids,
+        ):
+            accumulator.add_block(block)
+
+        if len(accumulator) == 0:
+            return
+
+        offset = 0
+        for viewer_id, watched, lanes in viewers:
+            channel_lanes = [
+                lane for lane in lanes if lane.channel == channel
+            ]
+            lane_numbers = range(offset, offset + len(channel_lanes))
+            offset += len(channel_lanes)
+            try:
+                results = accumulator.finish(
+                    exclude_file_ids=watched,
+                    limit=_CANDIDATES_PER_LANE,
+                    freshness=freshness,
+                    lanes=lane_numbers,
+                )
+            except Exception:
+                logger.exception(
+                    "Pickup: failed for drive=%s viewer=%s",
+                    drive, viewer_id,
+                )
+                failed.add(viewer_id)
+                scored_by_viewer.pop(viewer_id, None)
+                continue
+            scored = scored_by_viewer.setdefault(viewer_id, {})
+            for lane, hits in zip(channel_lanes, results, strict=True):
+                scored[lane.cluster_id] = list(hits)
 
     def _stale_work(
         self, drive: str, viewer_id: str, stamp: str,
