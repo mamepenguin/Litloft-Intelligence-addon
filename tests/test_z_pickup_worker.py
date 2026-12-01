@@ -60,11 +60,18 @@ def rig(monkeypatch, tmp_path):
         "viewers": ["v1"],
         "watched": {"v1": {"seen1"}},
         "history": {"v1": ["seen1"]},
-        "lanes": [Lane(
-            channel="clip_thumbnail", cluster_id="clip_thumbnail:0",
-            centroid=np.zeros(4, dtype=np.float32), member_count=3,
-            raw_weight=1.0, weight=1.0,
-        )],
+        "lanes": [
+            Lane(
+                channel="clip_thumbnail", cluster_id="clip_thumbnail:0",
+                centroid=np.zeros(4, dtype=np.float32), member_count=3,
+                raw_weight=1.0, weight=1.0,
+            ),
+            Lane(
+                channel="tfidf_keywords", cluster_id="tfidf_keywords:0",
+                centroid=np.zeros(4, dtype=np.float32), member_count=3,
+                raw_weight=1.0, weight=1.0,
+            ),
+        ],
         "loads": [],
         "scores": [],
         "played": {},
@@ -106,33 +113,43 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_mod.profile_mod, "CHANNELS",
                         ("clip_thumbnail", "tfidf_keywords"))
 
-    def fake_load(*, drive, channel):
+    def fake_blocks(*, drive, channel, file_ids, block_rows=4096):
         state["loads"].append((drive, channel))
         if channel in state.get("failing_channels", ()):
             raise RuntimeError("index unavailable")
         if channel != "clip_thumbnail":
-            return CandidateSet(channel=channel, drive=drive, file_ids=(),
-                                matrix=np.zeros((0, 0), dtype=np.float32))
-        return CandidateSet(
+            return iter(())
+        block = CandidateSet(
             channel=channel, drive=drive,
             file_ids=("c1", "c2", "c3"),
             matrix=np.eye(3, 4, dtype=np.float32),
         )
+        return iter((block,))
 
-    def fake_score(candidates, centroids, *, channel, exclude_file_ids, limit,
-                   freshness=None):
-        assert channel == candidates.channel, (
-            f"{channel} lanes scored against {candidates.channel} rows"
-        )
-        state["scores"].append(set(exclude_file_ids))
-        hits = [(f, 0.9 - i * 0.01, 0.9 - i * 0.01)
-                for i, f in enumerate(candidates.file_ids)
-                if f not in exclude_file_ids]
-        return [list(hits[:limit]) for _ in centroids]
+    class FakeAccumulator:
+        def __init__(self, centroids, *, channel):
+            self.channel = channel
+            self.centroids = list(centroids)
+            self.file_ids = []
 
-    monkeypatch.setattr(worker_mod, "load_candidates", fake_load)
-    monkeypatch.setattr(worker_mod, "score_lanes", fake_score)
-    state["orig_score"] = fake_score
+        def __len__(self):
+            return len(self.file_ids)
+
+        def add_block(self, block):
+            assert block.channel == self.channel
+            self.file_ids.extend(block.file_ids)
+
+        def finish(self, *, exclude_file_ids, limit, freshness=None, lanes=None):
+            state["scores"].append(set(exclude_file_ids))
+            lane_count = len(lanes) if lanes is not None else len(self.centroids)
+            hits = [(f, 0.9 - i * 0.01, 0.9 - i * 0.01)
+                    for i, f in enumerate(self.file_ids)
+                    if f not in exclude_file_ids]
+            return [list(hits[:limit]) for _ in range(lane_count)]
+
+    monkeypatch.setattr(worker_mod, "iter_candidate_blocks", fake_blocks)
+    monkeypatch.setattr(worker_mod, "LaneAccumulator", FakeAccumulator)
+    state["accumulator"] = FakeAccumulator
 
     def rows(drive="a", viewer="v1"):
         s = maker()
@@ -432,10 +449,14 @@ async def test_a_lane_is_scored_against_its_own_channels_candidates(rig):
     """
     seen = []
 
-    def recording_score(candidates, centroids, *, channel, exclude_file_ids, limit,
-                        freshness=None):
-        seen.append((channel, candidates.channel, len(centroids)))
-        return [[] for _ in centroids]
+    class RecordingAccumulator(rig["accumulator"]):
+        def add_block(self, block):
+            self.block_channel = block.channel
+            super().add_block(block)
+
+        def finish(self, *, exclude_file_ids, limit, freshness=None, lanes=None):
+            seen.append((self.block_channel, self.channel, len(lanes)))
+            return [[] for _ in range(len(lanes))]
 
     rig["lanes"] = [
         Lane(channel="clip_thumbnail", cluster_id="clip_thumbnail:0",
@@ -446,12 +467,12 @@ async def test_a_lane_is_scored_against_its_own_channels_candidates(rig):
              raw_weight=1.0, weight=1.0),
     ]
     import app.workers.pickup as mod
-    mod.score_lanes = recording_score
+    mod.LaneAccumulator = RecordingAccumulator
 
     try:
         await worker_mod.PickupWorker()._compute_for_drive("a")
     finally:
-        mod.score_lanes = rig["orig_score"]
+        mod.LaneAccumulator = rig["accumulator"]
 
     # tfidf_keywords has no rows in this rig, so only the visual lane is
     # scored — and it is scored against the visual candidate set.

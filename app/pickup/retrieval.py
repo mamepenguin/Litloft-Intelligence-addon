@@ -31,9 +31,11 @@ built out of that same history, so the nearest rows are overwhelmingly
 rows we must drop. A KNN cannot be widened far enough to survive that.
 
 So the shape is inverted. Scope and channel are settled in one indexed
-join, the vectors for exactly those rows are read, and a single matmul
-scores every lane at once. There is no ceiling, no widening loop, and no
-page at which the search gives up.
+join, the vectors for exactly those rows are read, and a matmul scores
+every lane at once. There is no ceiling, no widening loop, and no page
+at which the search gives up. The sweep reads those rows in blocks, so
+the vectors it holds are set by the block; only the per-file best score
+table grows with the drive's files.
 
 Two consequences worth naming:
 
@@ -52,7 +54,7 @@ Two consequences worth naming:
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -94,6 +96,10 @@ _FEED_MIN_SCORE = 0.45
 #: the file through on its next-best chunk.
 _NEAR_IDENTICAL_SCORE = 0.999
 
+#: Most candidate rows a sweep holds at once. The block is scored and
+#: released before the next one is read.
+_CANDIDATE_BLOCK_ROWS = 4096
+
 #: Vectors are read one statement per id, and that is the fast path.
 #:
 #: sqlite-vec does not decompose ``IN`` into point lookups: every such
@@ -123,7 +129,7 @@ def vector_table_for(channel: str) -> str:
 
 @dataclass(frozen=True)
 class CandidateSet:
-    """Every scorable row of one drive and channel.
+    """A batch of scorable rows of one drive and channel.
 
     One row per embedding, so a document appears once per chunk. The
     ``file_ids`` tuple is parallel to ``matrix``'s rows.
@@ -181,23 +187,15 @@ def _read_vectors(embedding_ids: Sequence[str], table: str) -> dict[str, bytes]:
     return out
 
 
-def load_candidates(*, drive: str, channel: str) -> CandidateSet:
-    """Load every scorable row for one drive and channel.
+def _normalise_identity(
+    identity: Sequence[tuple[str, str]], table: str,
+) -> tuple[list[str], np.ndarray]:
+    """File ids and normalised rows for one page of embedding identities.
 
-    Keyword-only with no defaults, so a missed call site is a
-    ``TypeError`` rather than a silent read of the whole library.
-
-    The result is independent of the viewer, so one sweep can build it
-    once per (drive, channel) and score every viewer's lanes against it.
+    A missing or zero-norm vector is skipped. A row of the wrong width is
+    reported here, because ``np.stack`` would fail later with nothing
+    pointing at the bad row.
     """
-    table = vector_table_for(channel)
-    identity = _row_identity(drive, channel)
-    if not identity:
-        return CandidateSet(
-            channel=channel, drive=drive, file_ids=(),
-            matrix=np.zeros((0, 0), dtype=np.float32),
-        )
-
     blobs = _read_vectors([embedding_id for embedding_id, _ in identity], table)
 
     file_ids: list[str] = []
@@ -208,9 +206,6 @@ def load_candidates(*, drive: str, channel: str) -> CandidateSet:
         if blob is None:
             continue
         vector = np.frombuffer(blob, dtype=np.float32)
-        # sqlite-vec validated width on the way in; reading the blobs
-        # directly means we validate it on the way out, or np.stack
-        # would fail later with nothing pointing at the bad row.
         if dimension is None:
             dimension = vector.shape[0]
         elif vector.shape[0] != dimension:
@@ -225,22 +220,84 @@ def load_candidates(*, drive: str, channel: str) -> CandidateSet:
         vectors.append(vector / norm)
 
     if not vectors:
-        return CandidateSet(
-            channel=channel, drive=drive, file_ids=(),
-            matrix=np.zeros((0, 0), dtype=np.float32),
-        )
+        return [], np.zeros((0, 0), dtype=np.float32)
 
     # ``np.stack`` of float32 rows is already float32, and an
     # ``astype`` without ``copy=False`` would duplicate the whole matrix
     # while the blobs and per-row arrays are still live — about 146 MiB
-    # extra for 100,000 rows at 384 dimensions, on the sweep that is
-    # also holding the profile.
+    # extra for 100,000 rows at 384 dimensions.
+    return file_ids, np.stack(vectors).astype(np.float32, copy=False)
+
+
+def load_candidates(*, drive: str, channel: str) -> CandidateSet:
+    """Load every scorable row for one drive and channel.
+
+    Keyword-only with no defaults, so a missed call site is a
+    ``TypeError`` rather than a silent read of the whole library.
+
+    The result is independent of the viewer. The sweep streams the same
+    rows in blocks instead; this whole-matrix form serves the operator
+    commands.
+    """
+    table = vector_table_for(channel)
+    file_ids, matrix = _normalise_identity(_row_identity(drive, channel), table)
     return CandidateSet(
-        channel=channel,
-        drive=drive,
-        file_ids=tuple(file_ids),
-        matrix=np.stack(vectors).astype(np.float32, copy=False),
+        channel=channel, drive=drive,
+        file_ids=tuple(file_ids), matrix=matrix,
     )
+
+
+def iter_candidate_blocks(
+    *,
+    drive: str,
+    channel: str,
+    file_ids: Collection[str],
+    block_rows: int = _CANDIDATE_BLOCK_ROWS,
+) -> Iterator[CandidateSet]:
+    """Yield one drive and channel's candidates in fixed-order blocks.
+
+    A row whose file is not in ``file_ids`` is dropped before its vector
+    is read. Identities are paged by embedding id with keyset pagination,
+    so the channel's id list is never held either; one page yields at
+    most ``block_rows`` rows.
+    """
+    table = vector_table_for(channel)
+    wanted = set(file_ids)
+    if not wanted or block_rows <= 0:
+        return
+
+    after: str | None = None
+    while True:
+        with get_search_db_read() as session:
+            query = (
+                session.query(Embedding.id, Embedding.file_id)
+                .join(IndexedFile, IndexedFile.file_id == Embedding.file_id)
+                .filter(
+                    Embedding.embedding_type == channel,
+                    IndexedFile.drive == drive,
+                    IndexedFile.active.is_(True),
+                )
+            )
+            if after is not None:
+                query = query.filter(Embedding.id > after)
+            page = query.order_by(Embedding.id).limit(block_rows).all()
+        if not page:
+            return
+        after = page[-1][0]
+        identity = [
+            (embedding_id, file_id)
+            for embedding_id, file_id in page
+            if file_id in wanted
+        ]
+        if identity:
+            block_ids, matrix = _normalise_identity(identity, table)
+            if block_ids:
+                yield CandidateSet(
+                    channel=channel, drive=drive,
+                    file_ids=tuple(block_ids), matrix=matrix,
+                )
+        if len(page) < block_rows:
+            return
 
 
 def restrict_candidates(
@@ -311,6 +368,133 @@ def arrival_stamp(drive: str) -> str:
     return f"{by_channel};videos={int(row[0])};newest={row[1]}"
 
 
+class LaneAccumulator:
+    """Each file's best similarity per lane, built block by block.
+
+    Only the per-file table grows with the drive. A block, its
+    similarity matrix and its raw vectors are released after each
+    ``add_block``.
+    """
+
+    def __init__(
+        self, centroids: Sequence[np.ndarray], *, channel: str,
+    ) -> None:
+        self.channel = channel
+        self.centroids = np.stack(
+            [np.asarray(c, dtype=np.float32) for c in centroids]
+        )
+        self._best: dict[str, np.ndarray] = {}
+        self._width: int | None = None
+
+    def __len__(self) -> int:
+        return len(self._best)
+
+    def add_block(self, candidates: CandidateSet) -> None:
+        if candidates.channel != self.channel:
+            raise ValueError(
+                f"{self.channel} lanes scored against {candidates.channel} rows"
+            )
+        if len(candidates) == 0:
+            return
+        matrix = candidates.matrix
+        if self.centroids.shape[1] != matrix.shape[1]:
+            raise ValueError(
+                f"lane centroids are {self.centroids.shape[1]}-wide but "
+                f"{self.channel} rows are {matrix.shape[1]}-wide"
+            )
+        if self._width is None:
+            self._width = matrix.shape[1]
+        elif matrix.shape[1] != self._width:
+            raise ValueError(
+                f"candidate blocks alternate width {self._width} and "
+                f"{matrix.shape[1]} for {self.channel}"
+            )
+
+        similarity = matrix @ self.centroids.T
+
+        # Reduce chunks to files by ``max``: a document is a candidate
+        # because some part of it is about the subject.
+        unique_files: list[str] = []
+        index_of: dict[str, int] = {}
+        row_index = np.empty(len(candidates), dtype=np.intp)
+        for position, file_id in enumerate(candidates.file_ids):
+            index = index_of.get(file_id)
+            if index is None:
+                index = len(unique_files)
+                index_of[file_id] = index
+                unique_files.append(file_id)
+            row_index[position] = index
+
+        block_best = np.full(
+            (len(unique_files), self.centroids.shape[0]),
+            -np.inf, dtype=np.float32,
+        )
+        np.maximum.at(block_best, row_index, similarity)
+
+        # Copy each row out: a view would keep the whole block's table
+        # alive for as long as any of its files remains a candidate.
+        for index, file_id in enumerate(unique_files):
+            row = block_best[index].copy()
+            current = self._best.get(file_id)
+            if current is None:
+                self._best[file_id] = row
+            else:
+                np.maximum(current, row, out=current)
+
+    def finish(
+        self,
+        *,
+        exclude_file_ids: Collection[str],
+        limit: int,
+        freshness: Mapping[str, float] | None = None,
+        lanes: Sequence[int] | None = None,
+    ) -> list[list[tuple[str, float, float]]]:
+        """Rank the accumulated files for ``lanes`` (every lane by default)."""
+        lane_numbers = (
+            list(range(self.centroids.shape[0]))
+            if lanes is None else list(lanes)
+        )
+        if limit <= 0 or not self._best:
+            return [[] for _ in lane_numbers]
+
+        files = list(self._best)
+        best = np.stack([self._best[file_id] for file_id in files])
+        excluded = np.fromiter(
+            (file_id in exclude_file_ids for file_id in files),
+            dtype=bool,
+            count=len(files),
+        )
+        keep = ~excluded
+
+        results: list[list[tuple[str, float, float]]] = []
+        for lane in lane_numbers:
+            scores = best[:, lane]
+            usable = (
+                keep
+                & (scores >= _FEED_MIN_SCORE)
+                & (scores < _NEAR_IDENTICAL_SCORE)
+            )
+            positions = np.flatnonzero(usable)
+            if positions.size == 0:
+                results.append([])
+                continue
+            rows: list[tuple[str, float, float]] = []
+            for position in positions:
+                file_id = files[int(position)]
+                similarity = float(scores[position])
+                # float64: ``similarity`` is already the exact float64 value
+                # of the stored float32 score, and multiplying in Python
+                # keeps freshness 1 byte-identical to similarity.
+                weight = (
+                    1.0 if freshness is None
+                    else freshness.get(file_id, freshness_mod.FLOOR)
+                )
+                rows.append((file_id, similarity, similarity * weight))
+            rows.sort(key=lambda row: (-row[2], -row[1], row[0]))
+            results.append(rows[:limit])
+        return results
+
+
 def score_lanes(
     candidates: CandidateSet,
     centroids: Sequence[np.ndarray],
@@ -320,7 +504,7 @@ def score_lanes(
     limit: int,
     freshness: Mapping[str, float] | None = None,
 ) -> list[list[tuple[str, float, float]]]:
-    """Score every lane against ``candidates`` in one pass.
+    """Score every lane against one block of ``candidates``.
 
     Args:
         candidates: Rows for one drive and channel.
@@ -353,62 +537,10 @@ def score_lanes(
     if not centroids or limit <= 0 or len(candidates) == 0:
         return [[] for _ in centroids]
 
-    query = np.stack([np.asarray(c, dtype=np.float32) for c in centroids])
-    if query.shape[1] != candidates.matrix.shape[1]:
-        raise ValueError(
-            f"lane centroids are {query.shape[1]}-wide but "
-            f"{candidates.channel} rows are {candidates.matrix.shape[1]}-wide"
-        )
-
-    similarity = candidates.matrix @ query.T
-
-    # Reduce chunks to files by ``max``: a document is a candidate
-    # because some part of it is about the subject.
-    unique_files: list[str] = []
-    index_of: dict[str, int] = {}
-    row_index = np.empty(len(candidates), dtype=np.intp)
-    for position, file_id in enumerate(candidates.file_ids):
-        index = index_of.get(file_id)
-        if index is None:
-            index = len(unique_files)
-            index_of[file_id] = index
-            unique_files.append(file_id)
-        row_index[position] = index
-
-    best = np.full((len(unique_files), query.shape[0]), -np.inf, dtype=np.float32)
-    np.maximum.at(best, row_index, similarity)
-
-    excluded = np.fromiter(
-        (file_id in exclude_file_ids for file_id in unique_files),
-        dtype=bool,
-        count=len(unique_files),
+    accumulator = LaneAccumulator(centroids, channel=channel)
+    accumulator.add_block(candidates)
+    return accumulator.finish(
+        exclude_file_ids=exclude_file_ids,
+        limit=limit,
+        freshness=freshness,
     )
-    keep = ~excluded
-
-    results: list[list[tuple[str, float, float]]] = []
-    for lane in range(query.shape[0]):
-        scores = best[:, lane]
-        usable = (
-            keep
-            & (scores >= _FEED_MIN_SCORE)
-            & (scores < _NEAR_IDENTICAL_SCORE)
-        )
-        positions = np.flatnonzero(usable)
-        if positions.size == 0:
-            results.append([])
-            continue
-        rows: list[tuple[str, float, float]] = []
-        for position in positions:
-            file_id = unique_files[int(position)]
-            similarity = float(scores[position])
-            # float64: ``similarity`` is already the exact float64 value of
-            # the stored float32 score, and multiplying in Python keeps
-            # freshness 1 byte-identical to similarity.
-            weight = (
-                1.0 if freshness is None
-                else freshness.get(file_id, freshness_mod.FLOOR)
-            )
-            rows.append((file_id, similarity, similarity * weight))
-        rows.sort(key=lambda row: (-row[2], -row[1], row[0]))
-        results.append(rows[:limit])
-    return results

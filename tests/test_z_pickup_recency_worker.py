@@ -378,26 +378,29 @@ async def test_spec_addon_103_a_settled_empty_feed_is_rebuilt_on_arrival(rig):
 
 
 async def test_spec_addon_103_i10_an_embedding_written_mid_computation_rebuilds_next_time(rig, monkeypatch):
-    """SPEC-ADDON-103 I10: the stamp is read before the candidate load, so a late write is caught."""
+    """SPEC-ADDON-103 I10: the stamp is read before the candidate read, so a late write is caught."""
     _base(rig)
     await _settled(rig)
 
-    original = worker_mod.load_candidates
+    original = worker_mod.iter_candidate_blocks
     written = []
 
-    def load_then_race(*, drive, channel):
+    def blocks_then_race(*, drive, channel, file_ids, block_rows=4096):
         if not written:
             rig.search.index("late", at_angle(6.0))
             written.append(channel)
-        return original(drive=drive, channel=channel)
+        return original(
+            drive=drive, channel=channel, file_ids=file_ids,
+            block_rows=block_rows,
+        )
 
-    monkeypatch.setattr(worker_mod, "load_candidates", load_then_race)
+    monkeypatch.setattr(worker_mod, "iter_candidate_blocks", blocks_then_race)
     rig.core.watch("c0", played_at=utcnow() - timedelta(minutes=5))
     await rig.sweep()
     raced = rig.header()
     assert written
 
-    monkeypatch.setattr(worker_mod, "load_candidates", original)
+    monkeypatch.setattr(worker_mod, "iter_candidate_blocks", original)
     await rig.sweep()
     after = rig.header()
 
