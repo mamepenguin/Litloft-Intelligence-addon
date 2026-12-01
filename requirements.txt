@@ -3,6 +3,9 @@ uvicorn[standard]==0.34.2
 sqlalchemy==2.0.40
 pyyaml==6.0.2
 httpx==0.28.1
+# openai and google-genai pull httpx2; 2.17.0 rejects the httpx.Timeout the
+# LLM client passes (TypeError: Invalid timeout).
+httpx2==2.16.2
 numpy==2.2.4
 onnxruntime==1.21.0
 # Picture OCR (SPEC-ADDON-050). RapidOCR ships its PP-OCRv6 models in the
