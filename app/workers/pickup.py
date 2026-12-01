@@ -13,13 +13,13 @@ Per drive:
      videos for the window, which is capped.
   3. Skip if their history and the stamp have not moved since the last
      run.
-  4. Read the live-video set and load the candidate rows for each
-     channel, once. Neither depends on the viewer, so every viewer of
-     the drive scores against the same matrices; candidates are cut to
-     the drive's videos. Freshness is computed once from the same read,
-     because age is a property of the file.
-  5. Cluster the window into engagement-weighted lanes, score every lane
-     in one matmul per channel, interleave, and store the result as rows.
+  4. Read the live-video set, then cluster each stale viewer's window
+     into engagement-weighted lanes. Neither depends on the candidate
+     rows. Freshness is computed once from the same read, because age
+     is a property of the file.
+  5. Stream each channel's candidate rows in fixed-size blocks once,
+     score every stale viewer's lanes against each block, interleave,
+     and store the result as rows.
   6. Record the feed's head in ``pickup_feed_log`` and prune old rows.
 
 The shape this replaced seeded a k-nearest-neighbour search from the
@@ -51,11 +51,9 @@ from app.pickup import feed as feed_mod
 from app.pickup import freshness as freshness_mod
 from app.pickup import profile as profile_mod
 from app.pickup.retrieval import (
-    CandidateSet,
+    LaneAccumulator,
     arrival_stamp,
-    load_candidates,
-    restrict_candidates,
-    score_lanes,
+    iter_candidate_blocks,
 )
 
 logger = logging.getLogger(__name__)
@@ -189,7 +187,7 @@ class PickupWorker:
         if not viewers:
             return
 
-        # Read the stamp *before* the candidate load and the live-video
+        # Read the stamp *before* the candidate read and the live-video
         # read. A video or embedding written after this read then moves
         # the next stamp, so the next computation rebuilds these viewers
         # again instead of skipping them on a checkpoint that vouches
@@ -208,9 +206,10 @@ class PickupWorker:
             return
 
         # Decide who needs rebuilding *before* touching the index. The
-        # candidate matrices cost a read of every vector in the drive,
-        # and on a quiet hour — the common case — none of it would be
-        # used. The staleness check is one small query per viewer.
+        # candidate read costs a scan of every vector in the drive's
+        # channels, and on a quiet hour — the common case — none of it
+        # would be used. The staleness check is one small query per
+        # viewer.
         pending: list[tuple[str, set[str], str]] = []
         for viewer_id in viewers:
             try:
@@ -229,41 +228,16 @@ class PickupWorker:
         if not pending:
             return
 
-        # Viewer-independent, so built once and scored against by all of
-        # them. On a drive with several viewers this is the difference
-        # between one read per channel and one per viewer per lane.
-        candidates: dict[str, CandidateSet] = {}
-        for channel in profile_mod.CHANNELS:
-            try:
-                candidates[channel] = await loop.run_in_executor(
-                    None, lambda c=channel: load_candidates(drive=drive, channel=c)
-                )
-            except Exception:
-                # Abandon the whole sweep for this drive rather than
-                # build feeds from the channels that happened to load.
-                # A partial feed is not merely thinner: it would be
-                # stored with a fresh checkpoint, and the next sweep
-                # would then skip the viewer as up to date. One
-                # transient error would outlive itself until the viewer
-                # watched something new.
-                logger.exception(
-                    "Pickup: could not load candidates drive=%s channel=%s; "
-                    "skipping this sweep",
-                    drive, channel,
-                )
-                return
-
         # Read the drive's live videos only after someone is stale: on a
-        # quiet hour this read and the candidate load are both wasted.
+        # quiet hour this read and the candidate read are both wasted.
         try:
             videos = await loop.run_in_executor(
                 None, lambda: profile_mod.live_videos(drive)
             )
         except Exception:
-            # Same reasoning as a failed candidate load: a feed built
-            # from a partial or unknown video set would be stored with a
-            # fresh checkpoint, so one transient error would outlive
-            # itself.
+            # A feed built from a partial or unknown video set would be
+            # stored with a fresh checkpoint, so one transient error
+            # would outlive itself.
             logger.exception(
                 "Pickup: could not read live videos drive=%s; skipping this sweep",
                 drive,
@@ -277,23 +251,172 @@ class PickupWorker:
             file_id: freshness_mod.freshness(created_at, now)
             for file_id, created_at in videos.items()
         }
+        live_ids = set(videos)
 
-        for channel, candidate_set in candidates.items():
-            candidates[channel] = restrict_candidates(candidate_set, set(videos))
-
+        # A viewer's history and lanes are small next to the candidate
+        # rows, so build them before the first block is read. A failure
+        # here skips only that viewer.
+        work: list[tuple[str, set[str], str, list, int]] = []
+        empty_feeds: list[tuple[str, str | None]] = []
         for viewer_id, watched, checkpoint in pending:
+            try:
+                history = await loop.run_in_executor(
+                    None,
+                    lambda v=viewer_id: profile_mod.profile_history(drive, v),
+                )
+                if not history:
+                    # No kept row: no video the viewer engaged with inside
+                    # the window. Deterministic until the history moves or
+                    # the day rolls, both of which the checkpoint covers.
+                    empty_feeds.append((viewer_id, checkpoint))
+                    continue
+                lanes = await loop.run_in_executor(
+                    None,
+                    lambda h=history, v=viewer_id:
+                        profile_mod.build_lanes(h, key=f"{drive}\x1f{v}"),
+                )
+                if not lanes:
+                    # Watched files inside the window, but none carrying
+                    # a vector yet. Indexing lagging, not a settled state.
+                    empty_feeds.append((viewer_id, None))
+                    continue
+                work.append(
+                    (viewer_id, watched, checkpoint, lanes, len(history)),
+                )
+            except Exception:
+                logger.exception(
+                    "Pickup: failed for drive=%s viewer=%s", drive, viewer_id,
+                )
+
+        # One streaming pass per channel scores every stale viewer's lanes
+        # on that channel together, whatever the drive's row count.
+        scored_by_viewer: dict[str, dict[str, list[tuple[str, float]]]] = {}
+        failed: set[str] = set()
+        for channel in profile_mod.CHANNELS:
+            viewers_here = [
+                (viewer_id, watched, lanes)
+                for viewer_id, watched, _checkpoint, lanes, _count in work
+                if viewer_id not in failed
+                and any(lane.channel == channel for lane in lanes)
+            ]
+            if not viewers_here:
+                continue
+
             try:
                 await loop.run_in_executor(
                     None,
-                    lambda v=viewer_id, w=watched, c=checkpoint:
+                    lambda c=channel, v=viewers_here:
+                        self._score_channel(
+                            drive, c, live_ids, v, freshness,
+                            scored_by_viewer, failed,
+                        ),
+                )
+            except Exception:
+                # Abandon the whole sweep for this drive rather than
+                # build feeds from the channels that happened to load.
+                # A partial feed is not merely thinner: it would be
+                # stored with a fresh checkpoint, and the next sweep
+                # would then skip the viewer as up to date. One
+                # transient error would outlive itself until the viewer
+                # watched something new.
+                logger.exception(
+                    "Pickup: could not read candidates drive=%s channel=%s; "
+                    "skipping this sweep",
+                    drive, channel,
+                )
+                return
+
+        # Nothing is stored until every channel has been read, so a block
+        # failure leaves every viewer's previous feed and checkpoint
+        # alone.
+        for viewer_id, checkpoint in empty_feeds:
+            try:
+                await loop.run_in_executor(
+                    None,
+                    lambda v=viewer_id, c=checkpoint:
+                        _store(drive, v, [], c),
+                )
+            except Exception:
+                logger.exception(
+                    "Pickup: failed for drive=%s viewer=%s", drive, viewer_id,
+                )
+
+        for viewer_id, _watched, checkpoint, lanes, history_count in work:
+            if viewer_id in failed:
+                continue
+            try:
+                await loop.run_in_executor(
+                    None,
+                    lambda v=viewer_id, c=checkpoint, l=lanes, n=history_count:
                         self._compute_for_viewer(
-                            drive, v, w, c, candidates, freshness,
+                            drive, v, c, l,
+                            scored_by_viewer.get(v, {}), n,
                         ),
                 )
             except Exception:
                 logger.exception(
                     "Pickup: failed for drive=%s viewer=%s", drive, viewer_id,
                 )
+
+    def _score_channel(
+        self,
+        drive: str,
+        channel: str,
+        live_ids: set[str],
+        viewers: list[tuple[str, set[str], list]],
+        freshness: dict[str, float],
+        scored_by_viewer: dict[str, dict[str, list[tuple[str, float]]]],
+        failed: set[str],
+    ) -> None:
+        """Stream one channel's blocks and score every viewer on it.
+
+        Runs in the executor because the block reader does synchronous
+        database work. A block read failure propagates so the caller can
+        abandon the sweep; one viewer's scoring failure is recorded and
+        skipped.
+        """
+        all_lanes = [
+            lane
+            for _viewer_id, _watched, lanes in viewers
+            for lane in lanes
+            if lane.channel == channel
+        ]
+        accumulator = LaneAccumulator(
+            [lane.centroid for lane in all_lanes], channel=channel,
+        )
+        for block in iter_candidate_blocks(
+            drive=drive, channel=channel, file_ids=live_ids,
+        ):
+            accumulator.add_block(block)
+
+        if len(accumulator) == 0:
+            return
+
+        offset = 0
+        for viewer_id, watched, lanes in viewers:
+            channel_lanes = [
+                lane for lane in lanes if lane.channel == channel
+            ]
+            lane_numbers = range(offset, offset + len(channel_lanes))
+            offset += len(channel_lanes)
+            try:
+                results = accumulator.finish(
+                    exclude_file_ids=watched,
+                    limit=_CANDIDATES_PER_LANE,
+                    freshness=freshness,
+                    lanes=lane_numbers,
+                )
+            except Exception:
+                logger.exception(
+                    "Pickup: failed for drive=%s viewer=%s",
+                    drive, viewer_id,
+                )
+                failed.add(viewer_id)
+                scored_by_viewer.pop(viewer_id, None)
+                continue
+            scored = scored_by_viewer.setdefault(viewer_id, {})
+            for lane, hits in zip(channel_lanes, results, strict=True):
+                scored[lane.cluster_id] = list(hits)
 
     def _stale_work(
         self, drive: str, viewer_id: str, stamp: str,
@@ -320,69 +443,27 @@ class PickupWorker:
         self,
         drive: str,
         viewer_id: str,
-        watched: set[str],
         checkpoint: str,
-        candidates: dict[str, CandidateSet],
-        freshness: dict[str, float],
+        lanes: list,
+        scored: dict[str, list[tuple[str, float]]],
+        history_count: int,
     ) -> None:
-        history = profile_mod.profile_history(drive, viewer_id)
-        if not history:
-            # No kept row: no video the viewer engaged with inside the
-            # window. Deterministic until the history moves or the day
-            # rolls, both of which the checkpoint covers, so record it —
-            # otherwise every sweep reloads every vector in the drive to
-            # learn the same thing.
-            _store(drive, viewer_id, [], checkpoint)
-            return
-
-        lanes = profile_mod.build_lanes(history, key=f"{drive}\x1f{viewer_id}")
-        if not lanes:
-            # Watched files inside the window, but none carrying a
-            # vector yet. Indexing lagging, not a settled state.
-            _store(drive, viewer_id, [], None)
-            return
-
-        scored: dict[str, list[tuple[str, float]]] = {}
-        for channel, channel_lanes in _by_channel(lanes).items():
-            candidate_set = candidates.get(channel)
-            if candidate_set is None or len(candidate_set) == 0:
-                continue
-            results = score_lanes(
-                candidate_set,
-                [lane.centroid for lane in channel_lanes],
-                channel=channel,
-                exclude_file_ids=watched,
-                limit=_CANDIDATES_PER_LANE,
-                freshness=freshness,
-            )
-            for lane, hits in zip(channel_lanes, results, strict=True):
-                scored[lane.cluster_id] = list(hits)
-
         items = feed_mod.interleave(lanes, scored, depth=_FEED_DEPTH)
         # An empty feed with kept rows is never settled. The checkpoint
         # tracks the viewer's history, not the state of the index, so
         # storing one against a checkpoint would strand a viewer whose
         # files simply had not been embedded yet: their history would not
         # move, and the sweep would keep skipping them. Recomputing an
-        # empty feed each hour is one matmul against an already-loaded
-        # matrix.
+        # empty feed each hour is one pass over the candidate blocks.
         computed_at = _store(
             drive, viewer_id, items, checkpoint if items else None,
         )
         logger.debug(
             "Pickup: %d kept rows, %d items across %d lanes for viewer=%s drive=%s",
-            len(history), len(items), len(lanes), viewer_id, drive,
+            history_count, len(items), len(lanes), viewer_id, drive,
         )
         if items:
             _log_feed(drive, viewer_id, computed_at, items)
-
-
-def _by_channel(lanes):
-    """Group lanes by channel, preserving their order within each."""
-    grouped: dict[str, list] = {}
-    for lane in lanes:
-        grouped.setdefault(lane.channel, []).append(lane)
-    return grouped
 
 
 def _store(
