@@ -22,7 +22,7 @@ RUN git clone --depth 1 --branch v0.1.6 https://github.com/asg017/sqlite-vec.git
 # Install only lightweight dependencies needed for tests
 COPY requirements.txt .
 RUN pip install --no-cache-dir \
-    sqlalchemy pyyaml numpy openai httpx \
+    sqlalchemy pyyaml numpy openai httpx httpx2==2.16.2 \
     fastapi==0.165.0 pydantic jinja2 \
     google-genai regex \
     beautifulsoup4 html2text lxml
