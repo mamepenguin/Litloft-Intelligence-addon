@@ -83,6 +83,22 @@ def test_spec_addon_203_i8_similar_for_a_document_lists_documents_and_pictures_p
     assert _similar() == before
 
 
+@pytest.mark.parametrize("state", ["mixed", "split_with_leftovers"])
+def test_spec_addon_203_i8_similar_for_a_document_never_lists_a_video_through_frame_text_in_text_content(
+    search_index, state,
+):
+    dim = search_index.dim("vec_text")
+    (set_mixed if state == "mixed" else set_split)(search_index)
+    add_rows(search_index, [Row("src", DOC, "e_src", "text_content", unit(dim, 0))])
+    add_rows(search_index, [
+        Row("near_video", VIDEO, "e_near_video", "text_content", at_distance(dim, 0.10, 1),
+            partition="text_content", chunk_index=0),
+        Row("doc", DOC, "e_doc", "text_content", at_distance(dim, 0.30, 2)),
+    ])
+
+    assert {f for f, _ in _similar()} == {"doc"}
+
+
 # ---------------------------------------------------------------------------
 # I8 / item 6: the image query's documents leg
 # ---------------------------------------------------------------------------

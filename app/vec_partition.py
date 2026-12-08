@@ -333,6 +333,8 @@ def rebuild_frame_text_split(engine: Engine, db_path: str) -> None:
         dbapi.isolation_level = None
         try:
             _split_frame_text(dbapi, db_path)
+        except Exception:
+            logger.exception("frame text split: rebuild failed; retrying at next start")
         finally:
             dbapi.isolation_level = previous
     finally:
@@ -377,8 +379,7 @@ def _split_frame_text(conn: sqlite3.Connection, db_path: str) -> None:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             _checkpoint(conn)
-            logger.exception("frame text split: rebuild failed; retrying at next start")
-            return
+            raise
         _checkpoint(conn)
     finally:
         conn.execute(f"PRAGMA cache_size = {int(previous_cache)}")

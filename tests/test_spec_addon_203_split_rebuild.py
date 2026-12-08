@@ -485,3 +485,25 @@ def test_spec_addon_203_item_12_a_text_model_change_leaves_the_marker(search_ind
     assert search_index.vectors("vec_text") == {}
     assert search_index.is_partitioned("vec_text")
     assert marker(search_index) == "1"
+
+
+def test_spec_addon_203_i7_an_error_before_the_rebuild_begins_lets_the_start_finish(
+    search_index, caplog, monkeypatch,
+):
+    import app.vec_partition as vec_partition
+
+    _seed_mixed(search_index)
+    before = search_index.keyed("vec_text")
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("disk usage unavailable")
+
+    monkeypatch.setattr(vec_partition.shutil, "disk_usage", refuse)
+    caplog.set_level(logging.INFO)
+    start()
+
+    assert search_index.keyed("vec_text") == before
+    assert marker(search_index) is None
+    assert any(
+        r.levelno == logging.ERROR and r.exc_info is not None for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]

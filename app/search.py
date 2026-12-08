@@ -3149,6 +3149,8 @@ def _visible_neighbours(
     )
     if drive:
         query = query.filter(IndexedFile.drive == drive)
+    if derived_partition(embedding_type, "video") == FRAME_TEXT:
+        query = query.filter(IndexedFile.file_type != "video")
     return query.all()
 
 
