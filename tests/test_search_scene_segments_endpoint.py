@@ -94,17 +94,17 @@ class World:
             ])
         vec = [
             {
-                "i": e, "t": etype,
+                "i": e, "t": etype, "d": self._files[f]["drive"],
                 "v": at_distance(self.dim, _distance(score), n + 1)
                 .astype(np.float32).tobytes(),
             }
-            for n, (e, _, _, score, etype) in enumerate(self._rows) if score is not None
+            for n, (e, f, _, score, etype) in enumerate(self._rows) if score is not None
         ]
         if vec:
             with index.engine.begin() as conn:
                 conn.execute(
-                    text("INSERT INTO vec_clip(embedding_id, embedding_type, vector) "
-                         "VALUES (:i, :t, :v)"),
+                    text("INSERT INTO vec_clip(embedding_id, embedding_type, drive, vector) "
+                         "VALUES (:i, :t, :d, :v)"),
                     vec,
                 )
         self._rows.clear()
@@ -358,10 +358,11 @@ class TestOrdering:
 
 class TestPartial:
     def _crowd(self, world, count):
+        # Frames of the request drive without a time: ineligible, nearest to the query.
         for i in range(count):
-            world.frame(f"crowd{i}", 10.0, 0.99, drive=OTHER)
+            world.frame(f"crowd{i}", None, 0.99)
 
-    def test_spec_addon_041_other_drives_filling_the_knn_leave_no_seed_and_partial_true(
+    def test_spec_addon_041_the_drives_own_ineligible_frames_filling_the_knn_leave_no_seed_and_partial_true(
         self, api, world,
     ):
         self._crowd(world, 4096)

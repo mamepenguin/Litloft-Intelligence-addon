@@ -17,7 +17,12 @@ from sqlalchemy import text
 
 from app.database import get_search_db, get_search_db_read, get_search_engine
 from app.models import Embedding
-from app.vec_partition import _FREE_SPACE_FACTOR, insert_vector_sql, read_vectors
+from app.vec_partition import (
+    _FREE_SPACE_FACTOR,
+    insert_vector_sql,
+    is_clip_drive_keyed,
+    read_vectors,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,12 +135,13 @@ def _move_file(file_id: str) -> tuple[int, int]:
         if not rows:
             return 0, 0
         vectors = _vector_rows(session, CHANGE_TABLE, [row.id for row in rows])
+        drive_keyed = is_clip_drive_keyed(session)
         moved = deleted = 0
         for row in rows:
             vector = vectors.get(row.id)
             if vector is not None and _movable(row.timestamp_start, scene_times):
                 session.execute(
-                    text(insert_vector_sql(SCENE_TABLE)),
+                    text(insert_vector_sql(SCENE_TABLE, drive_key=drive_keyed)),
                     {"id": row.id, "type": SCENE_TYPE, "vec": vector},
                 )
                 session.execute(

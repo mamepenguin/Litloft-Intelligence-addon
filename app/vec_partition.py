@@ -45,6 +45,7 @@ _FRAME_TEXT_SOURCE_TYPE = "text_content"
 _FRAME_TEXT_SOURCE_FILE_TYPE = "video"
 
 _PARTITION_RE = re.compile(r"embedding_type\s+TEXT\s+PARTITION\s+KEY", re.IGNORECASE)
+_DRIVE_RE = re.compile(r"\bdrive\s+TEXT\s+PARTITION\s+KEY", re.IGNORECASE)
 _DIM_RE = re.compile(r"float\[(\d+)\]")
 
 #: Free space the migration needs, as a multiple of the vector bytes it copies.
@@ -59,18 +60,30 @@ _REPAIR_BATCH = 500
 _SPLIT_CACHE_KIB = -524288
 
 
-def vec_table_ddl(table: str, dim: int, *, if_not_exists: bool = False) -> str:
+def vec_table_ddl(
+    table: str, dim: int, *, if_not_exists: bool = False, drive_key: bool = False,
+) -> str:
     guard = "IF NOT EXISTS " if if_not_exists else ""
-    return (
-        f"CREATE VIRTUAL TABLE {guard}{table} USING vec0("
-        f"embedding_id TEXT PRIMARY KEY, "
-        f"embedding_type TEXT PARTITION KEY, "
-        f"vector float[{dim}])"
-    )
+    columns = "embedding_id TEXT PRIMARY KEY, embedding_type TEXT PARTITION KEY, "
+    if drive_key:
+        columns += "drive TEXT PARTITION KEY, "
+    columns += f"vector float[{dim}]"
+    return f"CREATE VIRTUAL TABLE {guard}{table} USING vec0({columns})"
 
 
-def insert_vector_sql(table: str) -> str:
-    """The INSERT every writer uses, binding ``:id``, ``:type`` and ``:vec``."""
+def insert_vector_sql(table: str, *, drive_key: bool = False) -> str:
+    """The INSERT every writer uses, binding ``:id``, ``:type`` and ``:vec``.
+
+    With ``drive_key`` the row drive comes from the embedding's file, through a
+    scalar subquery: a file that is gone yields NULL, and the row is still
+    inserted.
+    """
+    if drive_key:
+        return (
+            f"INSERT INTO {table}(embedding_id, embedding_type, drive, vector) "
+            "VALUES(:id, :type, (SELECT f.drive FROM embeddings e "
+            "JOIN indexed_files f ON f.file_id = e.file_id WHERE e.id = :id), :vec)"
+        )
     return (
         f"INSERT INTO {table}(embedding_id, embedding_type, vector) "
         f"VALUES(:id, :type, :vec)"
@@ -153,6 +166,21 @@ def is_partitioned(conn: Connection, table: str) -> bool:
     return row is not None and _PARTITION_RE.search(row[0] or "") is not None
 
 
+def is_clip_drive_keyed(conn) -> bool:
+    """Whether ``vec_clip`` carries the ``drive`` partition key, read now."""
+    row = conn.execute(
+        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_clip'"),
+    ).fetchone()
+    return row is not None and _DRIVE_RE.search(row[0] or "") is not None
+
+
+def _clip_drive_keyed_raw(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_clip'",
+    ).fetchone()
+    return row is not None and _DRIVE_RE.search(row[0] or "") is not None
+
+
 def rekey_vector(conn: Connection, table: str, embedding_id: str, embedding_type: str) -> bool:
     """Move one vec row to ``embedding_type``'s partition, keeping its bytes.
 
@@ -167,7 +195,9 @@ def rekey_vector(conn: Connection, table: str, embedding_id: str, embedding_type
         return False
     conn.execute(text(f"DELETE FROM {table} WHERE embedding_id = :id"), {"id": embedding_id})
     conn.execute(
-        text(insert_vector_sql(table)),
+        text(insert_vector_sql(
+            table, drive_key=table == "vec_clip" and is_clip_drive_keyed(conn),
+        )),
         {"id": embedding_id, "type": embedding_type, "vec": row[0]},
     )
     return True
@@ -265,6 +295,27 @@ def _rebuild(conn: sqlite3.Connection, table: str, dim: int) -> int:
     # name, so the new table cannot be created beside it: copy through a plain
     # table instead.
     staging = f"{table}_migrate"
+    if table == "vec_clip":
+        conn.execute(
+            f"CREATE TABLE {staging} (embedding_id TEXT PRIMARY KEY, "
+            f"embedding_type TEXT NOT NULL, drive TEXT, vector BLOB NOT NULL)"
+        )
+        conn.execute(
+            f"INSERT INTO {staging} "
+            f"SELECT v.embedding_id, e.embedding_type, f.drive, v.vector "
+            f"FROM {table} v JOIN embeddings e ON e.id = v.embedding_id "
+            f"LEFT JOIN indexed_files f ON f.file_id = e.file_id"
+        )
+        count = conn.execute(f"SELECT COUNT(*) FROM {staging}").fetchone()[0]
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(vec_table_ddl(table, dim, drive_key=True))
+        conn.execute(
+            f"INSERT INTO {table}(embedding_id, embedding_type, drive, vector) "
+            f"SELECT embedding_id, embedding_type, drive, vector FROM {staging}"
+        )
+        conn.execute(f"DROP TABLE {staging}")
+        return count
+
     conn.execute(
         f"CREATE TABLE {staging} (embedding_id TEXT PRIMARY KEY, "
         f"embedding_type TEXT NOT NULL, vector BLOB NOT NULL)"
@@ -401,6 +452,82 @@ def _vec_dim(conn: sqlite3.Connection, table: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# One-time split of vec_clip by the file's drive
+# ---------------------------------------------------------------------------
+
+
+def rebuild_clip_drive_partition(engine: Engine, db_path: str) -> None:
+    """Give ``vec_clip`` the ``drive`` partition key, once.
+
+    Runs on a raw connection in autocommit mode with an explicit BEGIN for the
+    same reason the other rebuilds do: DDL must roll back with the copy. A
+    refusal or a failure is logged and returns, leaving the next start to retry.
+    """
+    if os.environ.get("INTELLIGENCE_SEARCH_DB_PATH", "").strip():
+        return
+    raw = engine.raw_connection()
+    try:
+        dbapi: sqlite3.Connection = raw.driver_connection
+        previous = dbapi.isolation_level
+        dbapi.isolation_level = None
+        try:
+            _key_clip_drive(dbapi, db_path)
+        except Exception:
+            logger.exception("clip drive rebuild failed; retrying at next start")
+        finally:
+            dbapi.isolation_level = previous
+    finally:
+        raw.close()
+
+
+def _key_clip_drive(conn: sqlite3.Connection, db_path: str) -> None:
+    if _clip_drive_keyed_raw(conn):
+        return
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_clip'",
+    ).fetchone()
+    if row is None:
+        return
+
+    total = conn.execute("SELECT COUNT(*) FROM vec_clip").fetchone()[0]
+    dim = _vec_dim(conn, "vec_clip")
+    estimated = total * dim * 4
+    required = _FREE_SPACE_FACTOR * estimated
+    free = shutil.disk_usage(Path(db_path).parent).free
+    if free < required:
+        logger.error(
+            "clip drive rebuild: not enough free disk: free=%d required=%d",
+            free, required,
+        )
+        return
+
+    logger.info(
+        "clip drive rebuild: start rows=%d estimated_bytes=%d", total, estimated,
+    )
+    started = time.monotonic()
+    previous_cache = conn.execute("PRAGMA cache_size").fetchone()[0]
+    conn.execute(f"PRAGMA cache_size = {_SPLIT_CACHE_KIB}")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            copied = _rebuild(conn, "vec_clip", dim)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            _checkpoint(conn)
+            raise
+        _checkpoint(conn)
+    finally:
+        conn.execute(f"PRAGMA cache_size = {int(previous_cache)}")
+
+    logger.info(
+        "clip drive rebuild: done rows_copied=%d orphans_dropped=%d elapsed=%.1fs",
+        copied, total - copied, time.monotonic() - started,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Repair of rows stored without a partition value
 # ---------------------------------------------------------------------------
 
@@ -410,16 +537,25 @@ def repair_unkeyed_rows(engine: Engine) -> dict[str, int]:
 
     Addon code older than the partitioned schema inserts without the partition
     column, and sqlite-vec stores NULL there, which no type-constrained KNN
-    returns. Each row's delete and re-insert commit together.
+    returns. On a keyed ``vec_clip`` the same happens to the ``drive`` column;
+    rows whose file drive exists are re-inserted in it, and rows without a file
+    are left alone. Each row's delete and re-insert commit together.
     """
     rekeyed = dropped = 0
     for table in VEC_TABLES:
         with engine.connect() as conn:
             if not is_partitioned(conn, table):
                 continue
+            missing = "embedding_type IS NULL"
+            if table == "vec_clip" and is_clip_drive_keyed(conn):
+                missing = (
+                    "embedding_type IS NULL OR (drive IS NULL AND EXISTS ("
+                    "SELECT 1 FROM embeddings e JOIN indexed_files f "
+                    "ON f.file_id = e.file_id WHERE e.id = vec_clip.embedding_id))"
+                )
             ids = [
                 r[0] for r in conn.execute(
-                    text(f"SELECT embedding_id FROM {table} WHERE embedding_type IS NULL")
+                    text(f"SELECT embedding_id FROM {table} WHERE {missing}")
                 )
             ]
         for start in range(0, len(ids), _REPAIR_BATCH):

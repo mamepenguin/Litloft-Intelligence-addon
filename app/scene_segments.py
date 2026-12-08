@@ -16,6 +16,7 @@ from app.database import get_search_db_read, get_search_engine
 from app.models import Embedding, IndexedFile
 from app.schemas import SceneSegment, SceneSegmentsResponse
 from app.search import _CLIP_DRIVE_FETCH_MAX, _l2_to_cosine_similarity
+from app.vec_partition import is_clip_drive_keyed
 
 MAX_GAP_SECONDS = 45.0
 SEGMENT_TAIL_SECONDS = 30.0
@@ -29,6 +30,11 @@ _KNN_SQL = (
     "SELECT embedding_id, distance FROM vec_clip "
     "WHERE vector MATCH :vec AND k = :limit AND embedding_type = 'clip' "
     "ORDER BY distance"
+)
+_DRIVE_KNN_SQL = (
+    "SELECT embedding_id, distance FROM vec_clip "
+    "WHERE vector MATCH :vec AND k = :limit AND embedding_type = 'clip' "
+    "AND drive = :drive ORDER BY distance"
 )
 
 
@@ -71,10 +77,13 @@ def _seeds(query_vector, drive: str) -> tuple[list[_Seed], int, float | None]:
     """Eligible KNN rows with their scores, best first, the row count the KNN
     returned, and the score of its last row."""
     with get_search_engine().connect() as conn:
-        rows = conn.execute(
-            sql_text(_KNN_SQL),
-            {"vec": query_vector.tobytes(), "limit": _CLIP_DRIVE_FETCH_MAX},
-        ).fetchall()
+        params = {"vec": query_vector.tobytes(), "limit": _CLIP_DRIVE_FETCH_MAX}
+        if is_clip_drive_keyed(conn):
+            sql = _DRIVE_KNN_SQL
+            params["drive"] = drive
+        else:
+            sql = _KNN_SQL
+        rows = conn.execute(sql_text(sql), params).fetchall()
     scores = {row[0]: _l2_to_cosine_similarity(row[1]) for row in rows}
     seeds: dict[str, _Seed] = {}
     with get_search_db_read() as session:

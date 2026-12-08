@@ -33,6 +33,7 @@ from app.vec_partition import (
     TEXT_PARTITIONS,
     derived_partition,
     frame_text_row_sql,
+    is_clip_drive_keyed,
     is_frame_text_split,
     read_vectors,
 )
@@ -948,17 +949,29 @@ def _vector_search_clip(
     engine = get_search_engine()
     vec_bytes = query_vector.tobytes()
 
-    # Scene search keeps the unconstrained KNN: constraining it to both
-    # partitions scans nearly the whole table anyway, and the candidate
-    # pool would change from the global nearest rows.
+    keyed_drive_knn = False
+    if include_scene_clip and drive and file_id_constraint is None:
+        with engine.connect() as conn:
+            keyed_drive_knn = is_clip_drive_keyed(conn)
+
     if include_scene_clip:
-        knn_sql = (
-            "SELECT embedding_id, distance "
-            "FROM vec_clip "
-            "WHERE vector MATCH :vec "
-            "ORDER BY distance "
-            "LIMIT :limit"
-        )
+        if keyed_drive_knn:
+            knn_sql = (
+                "SELECT embedding_id, distance "
+                "FROM vec_clip "
+                "WHERE vector MATCH :vec AND k = :limit "
+                "AND embedding_type IN ('clip', 'clip_thumbnail') "
+                "AND drive = :drive "
+                "ORDER BY distance"
+            )
+        else:
+            knn_sql = (
+                "SELECT embedding_id, distance "
+                "FROM vec_clip "
+                "WHERE vector MATCH :vec "
+                "ORDER BY distance "
+                "LIMIT :limit"
+            )
     else:
         knn_sql = (
             "SELECT embedding_id, distance "
@@ -982,6 +995,13 @@ def _vector_search_clip(
             ),
             knn_sql=knn_sql,
         )
+    elif keyed_drive_knn:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                sql_text(knn_sql),
+                {"vec": vec_bytes, "limit": limit, "drive": drive},
+            ).fetchall()
+        rows = sorted(rows, key=lambda row: row[1])[:limit]
     elif drive and not include_scene_clip:
         rows = _drive_thumbnail_neighbours(engine, knn_sql, vec_bytes, limit, drive)
     else:

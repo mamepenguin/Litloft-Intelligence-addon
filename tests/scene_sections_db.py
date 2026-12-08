@@ -56,6 +56,7 @@ class Video:
         self.mime = mime
         self.clip_dim = index.dim("vec_clip")
         self.text_dim = index.dim("vec_text")
+        self._clip_keyed = "drive" in (index.create_sql("vec_clip") or "")
         self._rows: list[tuple[str, str, str, float, np.ndarray | None]] = []
         self._ocr: list[tuple[float, float, str]] = []
         self._chunks: list[tuple[float, float, str]] = []
@@ -128,6 +129,17 @@ class Video:
         with self.index.engine.begin() as conn:
             for emb_id, etype, table, _, vector in rows:
                 if vector is None:
+                    continue
+                if table == "vec_clip" and self._clip_keyed:
+                    conn.execute(
+                        text(
+                            "INSERT INTO vec_clip(embedding_id, embedding_type, drive, vector) "
+                            "VALUES (:i, :t, :d, :v)"
+                        ),
+                        {"i": emb_id, "t": etype,
+                         "d": self.drive if with_file else None,
+                         "v": np.asarray(vector, dtype=np.float32).tobytes()},
+                    )
                     continue
                 conn.execute(
                     text(

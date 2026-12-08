@@ -24,6 +24,7 @@ from app.config import settings
 from app.vec_partition import (
     is_partitioned as _vec_is_partitioned,
     migrate_if_needed as _vec_partition_migrate,
+    rebuild_clip_drive_partition as _vec_clip_drive_rebuild,
     rebuild_frame_text_split as _vec_frame_text_split,
     rekey_vector as _rekey_vector,
     vec_table_ddl,
@@ -162,6 +163,7 @@ def init_search_db() -> None:
     _migrate_image_clip_to_clip_thumbnail()
     _migrate_vec_partition_if_needed()
     _vec_frame_text_split(_search_engine, _resolve_search_db_path())
+    _vec_clip_drive_rebuild(_search_engine, _resolve_search_db_path())
 
     # Migrate transcript_chunks for AI refine columns (idempotent).
     with _search_engine.begin() as conn:
@@ -1691,7 +1693,9 @@ def _create_vec_tables(conn: object) -> None:
         vec_table_ddl("vec_text", _get_text_embedding_dim(), if_not_exists=True)
     ))
     conn.execute(text(
-        vec_table_ddl("vec_clip", _get_clip_embedding_dim(), if_not_exists=True)
+        vec_table_ddl(
+            "vec_clip", _get_clip_embedding_dim(), if_not_exists=True, drive_key=True,
+        )
     ))
     # The frame scan's change frames live apart from the scene rows: nothing
     # but the selection reads them, and scene search must never see one.

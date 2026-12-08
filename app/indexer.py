@@ -44,7 +44,7 @@ from app.models import (
 )
 from app.processing_events import emit_processing_updated
 from app.sidecar_match import match_siblings
-from app.vec_partition import repair_unkeyed_rows
+from app.vec_partition import is_clip_drive_keyed, repair_unkeyed_rows, rekey_vector
 from app.workers.blip import check_idle_unload as check_blip_idle_unload
 from app.workers.clip_concepts import check_idle_unload as check_clip_concepts_idle_unload
 from app.workers.clip import (
@@ -1841,6 +1841,7 @@ class IndexManager:
                     title = meta.get("title") or ""
                     if indexed.filename != meta["filename"]:
                         mark_idf_terms_stale(session, file_id)
+                    previous_drive = indexed.drive
                     indexed.drive = meta["drive"]
                     indexed.file_path = abs_path
                     indexed.filename = meta["filename"]
@@ -1879,6 +1880,22 @@ class IndexManager:
                         indexed.description,
                         indexed.tags_text,
                     )
+
+                    if indexed.drive != previous_drive and is_clip_drive_keyed(session):
+                        session.flush()
+                        # Not a join with vec_clip: vec0 answers that by scanning
+                        # every row of the table, while an id is a point read.
+                        frame_rows = session.execute(
+                            sql_text(
+                                "SELECT id, embedding_type FROM embeddings "
+                                "WHERE file_id = :f AND vector_table = 'vec_clip'"
+                            ),
+                            {"f": file_id},
+                        ).fetchall()
+                        for embedding_id, embedding_type in frame_rows:
+                            rekey_vector(
+                                session, "vec_clip", embedding_id, embedding_type,
+                            )
 
         await asyncio.to_thread(_apply_moves)
 

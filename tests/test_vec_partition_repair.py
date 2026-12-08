@@ -56,7 +56,11 @@ def test_spec_addon_022_unkeyed_rows_are_rekeyed_or_dropped(search_index, caplog
         search_index.put_vector("vec_text", f"orphan{n}", random_vector(text_dim, 50 + n))
     keyed_vec = random_vector(clip_dim, 99)
     search_index.add_embedding("c_keyed", "vid1", "clip_thumbnail", "vec_clip")
-    search_index.put_vector("vec_clip", "c_keyed", keyed_vec, partition="clip_thumbnail")
+    search_index.sql(
+        "INSERT INTO vec_clip(embedding_id, embedding_type, drive, vector) "
+        "VALUES (:i, :t, :d, :v)",
+        i="c_keyed", t="clip_thumbnail", d="home", v=keyed_vec.tobytes(),
+    )
 
     caplog.set_level(logging.INFO)
     _repair()

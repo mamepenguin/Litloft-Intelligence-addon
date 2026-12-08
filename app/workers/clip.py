@@ -25,7 +25,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from app.vec_partition import insert_vector_sql
+from app.vec_partition import insert_vector_sql, is_clip_drive_keyed
 from app.config import settings, validate_file_path
 from app.database import get_search_db, get_search_db_read
 from app.frame_cache import frame_cache_dir, round_ms, tile_cache_dir
@@ -1606,7 +1606,9 @@ def _store_clip_embedding(
 
     vec_bytes = vector.tobytes()
     session.execute(
-        sql_text(insert_vector_sql("vec_clip")),
+        sql_text(insert_vector_sql(
+            "vec_clip", drive_key=is_clip_drive_keyed(session),
+        )),
         {"id": embedding_id, "type": embedding_type, "vec": vec_bytes},
     )
 
