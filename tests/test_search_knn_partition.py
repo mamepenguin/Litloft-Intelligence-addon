@@ -18,6 +18,7 @@ import pytest
 from app import search as search_mod
 from app.config import SearchConfig
 from app.rag import coarse_retriever as cr_mod
+from tests.frame_text_split_db import set_mixed
 from tests.vec_partition_db import (  # noqa: F401
     at_distance,
     search_index,
@@ -388,9 +389,9 @@ def test_spec_addon_025_search_with_scene_off_finds_the_drives_thumbnails_behind
 # ---------------------------------------------------------------------------
 
 
-def _row(index, table, emb_id, etype, d, axis, *, keyed=True):
+def _row(index, table, emb_id, etype, d, axis, *, keyed=True, mime="video/mp4"):
     file_id = f"f_{emb_id}"
-    index.add_file(file_id)
+    index.add_file(file_id, mime_type=mime)
     index.add_embedding(emb_id, file_id, etype, table)
     vector = at_distance(index.dim(table), d, axis)
     if keyed:
@@ -440,28 +441,29 @@ def test_spec_addon_025_text_channel_takes_the_nearest_rows_of_every_type(
     _use_search_config(
         monkeypatch, score_gap_threshold=0.0, min_score_text=-1.0, score_cutoff_margin=10.0,
     )
+    set_mixed(search_index)
     rows = [
-        ("speech_a", "whisper", 0.20, True),
-        ("meta_a", "metadata", 0.25, True),
-        ("unkeyed_meta", "metadata", 0.30, False),
-        ("visual", "video_visual_scene", 0.35, True),
-        ("doc_a", "text_content", 0.40, True),
-        ("unkeyed_speech", "whisper", 0.45, False),
-        ("speech_b", "whisper", 0.50, True),
-        ("meta_b", "metadata", 0.60, True),
-        ("doc_b", "text_content", 0.70, True),
-        ("speech_c", "whisper", 0.80, True),
-        ("meta_far", "metadata", 1.00, True),
-        ("doc_far", "text_content", 1.10, True),
+        ("speech_a", "whisper", 0.20, True, "video/mp4"),
+        ("meta_a", "metadata", 0.25, True, "video/mp4"),
+        ("unkeyed_meta", "metadata", 0.30, False, "video/mp4"),
+        ("visual", "video_visual_scene", 0.35, True, "video/mp4"),
+        ("doc_a", "text_content", 0.40, True, "text/plain"),
+        ("unkeyed_speech", "whisper", 0.45, False, "video/mp4"),
+        ("speech_b", "whisper", 0.50, True, "video/mp4"),
+        ("meta_b", "metadata", 0.60, True, "video/mp4"),
+        ("doc_b", "text_content", 0.70, True, "text/plain"),
+        ("speech_c", "whisper", 0.80, True, "video/mp4"),
+        ("meta_far", "metadata", 1.00, True, "video/mp4"),
+        ("doc_far", "text_content", 1.10, True, "text/plain"),
     ]
-    for i, (emb_id, etype, d, keyed) in enumerate(rows):
-        _row(search_index, "vec_text", emb_id, etype, d, i, keyed=keyed)
+    for i, (emb_id, etype, d, keyed, mime) in enumerate(rows):
+        _row(search_index, "vec_text", emb_id, etype, d, i, keyed=keyed, mime=mime)
 
     got = _scores(search_mod._vector_search_text(
         unit(search_index.dim("vec_text"), 0), 10, mode="precision",
     ))
 
-    expected = {e: _score(d) for e, t, d, _ in rows[:10] if t != "video_visual_scene"}
+    expected = {e: _score(d) for e, t, d, _, _mime in rows[:10] if t != "video_visual_scene"}
     assert set(got) == set(expected)
     for emb_id, score in expected.items():
         assert got[emb_id] == pytest.approx(score, abs=1e-4)

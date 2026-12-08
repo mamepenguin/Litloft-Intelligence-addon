@@ -16,6 +16,7 @@ import app.database as database
 from app import search as search_mod
 from app.config import SearchConfig
 from app.models import Embedding, IndexedFile
+from tests.frame_text_split_db import set_mixed
 from tests.matching_core_double import MatchingCore, install
 from tests.search_endpoint_db import (  # noqa: F401
     DRIVE,
@@ -480,6 +481,10 @@ CLOSED_TABLE = [
 def test_spec_addon_048_i3_a_match_type_outside_the_table_makes_no_passage(
     api, search_index, ready, no_hydration, seed_one,  # noqa: F811
 ):
+    # A ``blip_caption`` embedding has no vector row in the index; the seed
+    # gives it one only to reach the passage layer, which the whole-table scan
+    # of the mixed state does and the per-partition scan does not.
+    set_mixed(search_index)
     seed_one(Seed(search_index), search_index)
 
     body = _ok(api("/search", {"passages": "true", "q": "warehouse"}))
@@ -817,21 +822,16 @@ def test_spec_addon_048_i5_a_keyword_match_elsewhere_in_the_file_does_not_mark_a
     _file(search_index, "vid", file_type="video", mime="video/mp4")
     seed.transcript("vid", 0, "warehouse", times=(10.0, 20.0))
     _vector(
-        search_index, "vid", etype="text_content", score=0.90, axis=2,
-        chunk_index=5, preview="unrelated body",
-    )
-    search_index.sql(
-        "INSERT INTO video_frame_texts"
-        "(file_id, chunk_index, start_time, end_time, text) "
-        "VALUES('vid', 5, 30.0, 40.0, 'unrelated body')"
+        search_index, "vid", etype="whisper", score=0.90, axis=2,
+        preview="unrelated body", start=30.0, end=40.0, chunk_index=5,
     )
 
     body = _ok(api("/search", {"passages": "true", "q": "warehouse"}))
 
-    by_kind = {passage["kind"]: passage for passage in _passages(body, "vid")}
-    assert by_kind["utterance"]["keyword"] is True
-    assert by_kind["screen_text"]["keyword"] is False
-    assert by_kind["screen_text"]["highlight_terms"] == []
+    by_start = {passage["start"]: passage for passage in _passages(body, "vid")}
+    assert by_start[10.0]["keyword"] is True
+    assert by_start[30.0]["keyword"] is False
+    assert by_start[30.0]["highlight_terms"] == []
 
 
 # ---------------------------------------------------------------------------

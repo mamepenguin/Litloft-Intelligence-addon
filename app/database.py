@@ -24,6 +24,7 @@ from app.config import settings
 from app.vec_partition import (
     is_partitioned as _vec_is_partitioned,
     migrate_if_needed as _vec_partition_migrate,
+    rebuild_frame_text_split as _vec_frame_text_split,
     rekey_vector as _rekey_vector,
     vec_table_ddl,
 )
@@ -160,6 +161,7 @@ def init_search_db() -> None:
     # Spec 2026-05-02-thumbnail-clip-default-shallow-search.md.
     _migrate_image_clip_to_clip_thumbnail()
     _migrate_vec_partition_if_needed()
+    _vec_frame_text_split(_search_engine, _resolve_search_db_path())
 
     # Migrate transcript_chunks for AI refine columns (idempotent).
     with _search_engine.begin() as conn:

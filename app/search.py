@@ -28,7 +28,14 @@ from app.models import Embedding, IndexedFile, TranscriptChunk
 from app.workers.clip import embed_text_clip
 from app.workers.embedder import embed_query
 from app.workers.whisper import LOFT_MIME
-from app.vec_partition import read_vectors
+from app.vec_partition import (
+    FRAME_TEXT,
+    TEXT_PARTITIONS,
+    derived_partition,
+    frame_text_row_sql,
+    is_frame_text_split,
+    read_vectors,
+)
 
 if TYPE_CHECKING:
     from app.rag.query_transform import RequiredTerm
@@ -543,6 +550,7 @@ def _scoped_vector_rows(
     knn_sql: str,
     allowed_types: tuple[str, ...] | None = None,
     excluded_types: tuple[str, ...] = (),
+    exclude_frame_text: bool = False,
 ) -> list[tuple[str, float]]:
     """The scope's nearest ``limit`` rows of ``table``, as ``(id, distance)``.
 
@@ -550,17 +558,25 @@ def _scoped_vector_rows(
     so a narrow scope is never crowded out by nearer rows outside it. Above
     that the unconstrained KNN is widened, keeping in-scope rows until
     ``limit`` survives or the table is exhausted.
+
+    ``exclude_frame_text`` leaves a video's ``text_content`` rows out of both
+    the count and either read: their vectors are not this channel's evidence.
     """
     scope_json = json.dumps(scope)
     type_sql, type_params = _scope_type_sql(allowed_types, excluded_types)
     type_params = {"table": table, **type_params}
+    frame_sql = ""
+    frame_visible_sql = ""
+    if exclude_frame_text:
+        frame_sql = " AND NOT " + frame_text_row_sql("embeddings")
+        frame_visible_sql = " AND NOT " + frame_text_row_sql("e")
 
     with engine.connect() as conn:
         count = conn.execute(
             sql_text(
                 "SELECT COUNT(*) FROM embeddings WHERE "
                 "file_id IN (SELECT value FROM json_each(:scope)) "
-                "AND vector_table = :table" + type_sql
+                "AND vector_table = :table" + type_sql + frame_sql
             ),
             {"scope": scope_json, **type_params},
         ).scalar_one()
@@ -573,7 +589,7 @@ def _scoped_vector_rows(
                     sql_text(
                         "SELECT id FROM embeddings WHERE "
                         "file_id IN (SELECT value FROM json_each(:scope)) "
-                        "AND vector_table = :table" + type_sql
+                        "AND vector_table = :table" + type_sql + frame_sql
                     ),
                     {"scope": scope_json, **type_params},
                 ).fetchall()
@@ -611,7 +627,7 @@ def _scoped_vector_rows(
                         "SELECT e.id FROM embeddings e WHERE "
                         "e.id IN (SELECT value FROM json_each(:ids)) "
                         "AND e.file_id IN (SELECT value FROM json_each(:scope)) "
-                        "AND e.vector_table = :table" + type_sql
+                        "AND e.vector_table = :table" + type_sql + frame_visible_sql
                     ),
                     {
                         "ids": json.dumps([row[0] for row in rows]),
@@ -683,13 +699,31 @@ def _vector_search_text(
     engine = get_search_engine()
     vec_bytes = query_vector.tobytes()
 
-    knn_sql = (
-        "SELECT embedding_id, distance "
-        "FROM vec_text "
-        "WHERE vector MATCH :vec "
-        "ORDER BY distance "
-        "LIMIT :limit"
-    )
+    with engine.connect() as conn:
+        split = is_frame_text_split(conn)
+
+    # ``k`` applies to each partition, so each text partition contributes its
+    # own nearest ``limit`` rows; the merge below cuts the total.
+    if split:
+        partitions = tuple(TEXT_PARTITIONS) + (
+            ("video_visual_scene",) if include_video_visual_scene else ()
+        )
+        names = ", ".join(f"'{part}'" for part in partitions)
+        knn_sql = (
+            "SELECT embedding_id, distance "
+            "FROM vec_text "
+            "WHERE vector MATCH :vec AND k = :limit "
+            f"AND embedding_type IN ({names}) "
+            "ORDER BY distance"
+        )
+    else:
+        knn_sql = (
+            "SELECT embedding_id, distance "
+            "FROM vec_text "
+            "WHERE vector MATCH :vec "
+            "ORDER BY distance "
+            "LIMIT :limit"
+        )
 
     if file_id_constraint is not None:
         rows = _scoped_vector_rows(
@@ -702,6 +736,7 @@ def _vector_search_text(
                 () if include_video_visual_scene else ("video_visual_scene",)
             ),
             knn_sql=knn_sql,
+            exclude_frame_text=True,
         )
     else:
         with engine.connect() as conn:
@@ -713,11 +748,30 @@ def _vector_search_text(
     if not rows:
         return []
 
-    embedding_ids = [row[0] for row in rows]
-    distances = {row[0]: row[1] for row in rows}
+    with get_search_db_read() as session:
+        found = (
+            session.query(Embedding, IndexedFile.file_type)
+            .outerjoin(IndexedFile, IndexedFile.file_id == Embedding.file_id)
+            .filter(Embedding.id.in_([row[0] for row in rows]))
+            .all()
+        )
+    embeddings = {emb.id: emb for emb, _ in found}
+    frame_text_ids = {
+        emb.id
+        for emb, file_type in found
+        if derived_partition(emb.embedding_type, file_type) == FRAME_TEXT
+    }
+    kept = sorted(
+        ((row[0], row[1]) for row in rows if row[0] not in frame_text_ids),
+        key=lambda item: item[1],
+    )[:limit]
+    if not kept:
+        return []
+
+    distances = {embedding_id: distance for embedding_id, distance in kept}
 
     # Convert all distances to cosine similarities for gap analysis
-    all_scores = [_l2_to_cosine_similarity(row[1]) for row in rows]
+    all_scores = [_l2_to_cosine_similarity(distance) for _, distance in kept]
 
     search_config = settings.search
     if mode == "recall":
@@ -759,47 +813,43 @@ def _vector_search_text(
                 )
                 return []
 
-    with get_search_db_read() as session:
-        embeddings = (
-            session.query(Embedding)
-            .filter(Embedding.id.in_(embedding_ids))
-            .all()
-        )
+    # Stage 1: type filter + absolute threshold filter
+    candidates: list[_VectorMatch] = []
+    for embedding_id, _distance in kept:
+        emb = embeddings.get(embedding_id)
+        if emb is None:
+            continue
+        if (
+            not include_video_visual_scene
+            and emb.embedding_type == "video_visual_scene"
+        ):
+            continue
+        score = _l2_to_cosine_similarity(distances[embedding_id])
+        if score < min_score:
+            continue
+        candidates = [
+            *candidates,
+            _VectorMatch(
+                embedding_id=emb.id,
+                file_id=emb.file_id,
+                score=score,
+                embedding_type=emb.embedding_type,
+                content_preview=emb.content_preview,
+                timestamp_start=emb.timestamp_start,
+                timestamp_end=emb.timestamp_end,
+                page=emb.page,
+                chunk_index=emb.chunk_index,
+            ),
+        ]
 
-        # Stage 1: type filter + absolute threshold filter
-        candidates: list[_VectorMatch] = []
-        for emb in embeddings:
-            if (
-                not include_video_visual_scene
-                and emb.embedding_type == "video_visual_scene"
-            ):
-                continue
-            score = _l2_to_cosine_similarity(distances.get(emb.id, 2.0))
-            if score < min_score:
-                continue
-            candidates = [
-                *candidates,
-                _VectorMatch(
-                    embedding_id=emb.id,
-                    file_id=emb.file_id,
-                    score=score,
-                    embedding_type=emb.embedding_type,
-                    content_preview=emb.content_preview,
-                    timestamp_start=emb.timestamp_start,
-                    timestamp_end=emb.timestamp_end,
-                    page=emb.page,
-                    chunk_index=emb.chunk_index,
-                ),
-            ]
+    if not candidates:
+        return []
 
-        if not candidates:
-            return []
+    # Stage 3: margin cutoff — keep only within margin of top score
+    best_score = max(c.score for c in candidates)
+    results = [c for c in candidates if c.score >= best_score - margin]
 
-        # Stage 3: margin cutoff — keep only within margin of top score
-        best_score = max(c.score for c in candidates)
-        results = [c for c in candidates if c.score >= best_score - margin]
-
-        return results
+    return results
 
 
 _CLIP_MATCH_TYPES = frozenset({"clip", "clip_thumbnail"})
@@ -3099,6 +3149,8 @@ def _visible_neighbours(
     )
     if drive:
         query = query.filter(IndexedFile.drive == drive)
+    if derived_partition(embedding_type, "video") == FRAME_TEXT:
+        query = query.filter(IndexedFile.file_type != "video")
     return query.all()
 
 
