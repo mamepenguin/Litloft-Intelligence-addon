@@ -55,6 +55,9 @@ _FREE_SPACE_FACTOR = 4
 
 _REPAIR_BATCH = 500
 
+#: Page cache for the frame-text split, in KiB as ``PRAGMA cache_size`` takes it.
+_SPLIT_CACHE_KIB = -524288
+
 
 def vec_table_ddl(table: str, dim: int, *, if_not_exists: bool = False) -> str:
     guard = "IF NOT EXISTS " if if_not_exists else ""
@@ -359,18 +362,26 @@ def _split_frame_text(conn: sqlite3.Connection, db_path: str) -> None:
         "frame text split: start rows=%d estimated_bytes=%d", total, estimated,
     )
     started = time.monotonic()
-    conn.execute("BEGIN IMMEDIATE")
+    previous_cache = conn.execute("PRAGMA cache_size").fetchone()[0]
+    # Reading vec0 rows while writing the staging table in one transaction
+    # thrashes the default page cache: 3.86 M 256-dim rows took 1,151 s with
+    # it and 186 s with this one.
+    conn.execute(f"PRAGMA cache_size = {_SPLIT_CACHE_KIB}")
     try:
-        copied = _rebuild(conn, "vec_text", dim)
-        _write_split_marker(conn)
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            copied = _rebuild(conn, "vec_text", dim)
+            _write_split_marker(conn)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            _checkpoint(conn)
+            logger.exception("frame text split: rebuild failed; retrying at next start")
+            return
         _checkpoint(conn)
-        logger.exception("frame text split: rebuild failed; retrying at next start")
-        return
-    _checkpoint(conn)
+    finally:
+        conn.execute(f"PRAGMA cache_size = {int(previous_cache)}")
 
     logger.info(
         "frame text split: done rows_copied=%d orphans_dropped=%d elapsed=%.1fs",
