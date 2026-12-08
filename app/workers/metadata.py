@@ -195,6 +195,7 @@ def _store_embedding(
     timestamp_end: float | None = None,
     page: int | None = None,
     chunk_index: int | None = None,
+    partition: str | None = None,
 ) -> None:
     """Store an embedding record and its vector in the vec table.
 
@@ -211,6 +212,8 @@ def _store_embedding(
         page: Optional one-based document page.
         chunk_index: Optional index of the chunk within the file, the
             join key into ``fts_text_content``.
+        partition: Optional vec partition, for a row whose partition is not
+            its ``embedding_type`` (a video's frame text).
     """
     embedding_record = Embedding(
         id=embedding_id,
@@ -232,7 +235,11 @@ def _store_embedding(
     vec_bytes = vector.tobytes()
     session.execute(
         sql_text(insert_vector_sql(table)),
-        {"id": embedding_id, "type": embedding_type, "vec": vec_bytes},
+        {
+            "id": embedding_id,
+            "type": embedding_type if partition is None else partition,
+            "vec": vec_bytes,
+        },
     )
 
 

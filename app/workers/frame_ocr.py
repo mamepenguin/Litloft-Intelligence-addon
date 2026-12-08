@@ -43,6 +43,7 @@ from app.video_frames import (
     probe_geometry as _probe_geometry,
     reachable as _reachable,
 )
+from app.vec_partition import FRAME_TEXT
 from app.workers.metadata import _remove_embeddings, _store_embedding, embed_passages
 from app.workers.ocr import _get_engine, detect_boxes, recognise_boxes
 from app.workers.whisper import LOFT_MIME, _NoLongerALoft, _skip_no_longer_loft
@@ -637,6 +638,7 @@ def _build_rows(file_id: str, *, require_loft_mime: bool = False) -> bool:
                     chunk_index=chunk["chunk_index"],
                     timestamp_start=chunk["start_time"],
                     timestamp_end=chunk["end_time"],
+                    partition=FRAME_TEXT,
                 )
             if chunks:
                 upsert_fts_text_content(session, file_id, [

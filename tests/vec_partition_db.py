@@ -146,17 +146,26 @@ class SearchIndex:
 
     def add_many(self, rows) -> None:
         """Bulk ``(file_id, drive, active, emb_id, embedding_type, table, vector)``
-        rows, one file per distinct file_id, every vec row keyed by its type."""
-        files = {}
-        for file_id, drive, active, *_ in rows:
-            files.setdefault(file_id, (drive, active))
+        rows, one file per distinct file_id, every vec row keyed by its type.
+
+        A file with a ``text_content`` row is a document: on a video that row is
+        frame text, which the text channel does not read.
+        """
+        files: dict[str, tuple[str, bool, bool]] = {}
+        for file_id, drive, active, _emb, etype, _table, _vec in rows:
+            _, _, document = files.get(file_id, (drive, active, False))
+            files[file_id] = (drive, active, document or etype == "text_content")
         with database.get_search_db() as s:
             s.add_all([
                 IndexedFile(
-                    file_id=f, drive=d, filename=f"{f}.mp4", file_path=f"/drives/{d}/{f}.mp4",
-                    file_type="video", mime_type="video/mp4", file_size=1, active=a,
+                    file_id=f, drive=d,
+                    filename=f"{f}.mp4",
+                    file_path=f"/drives/{d}/{f}.mp4",
+                    file_type="document" if document else "video",
+                    mime_type="text/plain" if document else "video/mp4",
+                    file_size=1, active=a,
                 )
-                for f, (d, a) in files.items()
+                for f, (d, a, document) in files.items()
             ])
             s.add_all([
                 Embedding(

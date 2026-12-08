@@ -50,7 +50,8 @@ def test_spec_addon_022_unkeyed_rows_are_rekeyed_or_dropped(search_index, caplog
         vec = random_vector(text_dim, n)
         search_index.add_embedding(emb_id, "vid1", etype, "vec_text")
         search_index.put_vector("vec_text", emb_id, vec)
-        expected_text[emb_id] = (etype, vec.tobytes())
+        partition = "frame_text" if etype == "text_content" else etype
+        expected_text[emb_id] = (partition, vec.tobytes())
     for n in range(2):
         search_index.put_vector("vec_text", f"orphan{n}", random_vector(text_dim, 50 + n))
     keyed_vec = random_vector(clip_dim, 99)

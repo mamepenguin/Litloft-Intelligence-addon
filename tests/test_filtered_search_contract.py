@@ -372,7 +372,7 @@ def test_spec_addon_047_i5_unfiltered_search_never_resolves_a_filter(
 ):
     dim = search_index.dim("vec_text")
     for file_id, score, axis in (("near", 0.95, 10), ("far", 0.80, 20)):
-        search_index.add_file(file_id, drive=DRIVE)
+        search_index.add_file(file_id, drive=DRIVE, mime_type="text/plain")
         search_index.add_embedding(f"e_{file_id}", file_id, "text_content", "vec_text")
         search_index.put_vector(
             "vec_text", f"e_{file_id}",

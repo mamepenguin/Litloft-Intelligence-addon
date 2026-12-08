@@ -248,9 +248,6 @@ def test_spec_addon_136_i1_every_other_screen_text_passage_has_all_three_null(
     _segment(seed, "sevennum", 0, 10.0, 20.0, seven_numbers)
     _file("textnum")
     _segment(seed, "textnum", 0, 10.0, 20.0, text_number)
-    _file("vector")
-    _segment(seed, "vector", 0, 10.0, 20.0, LINES, keyword=False)
-    _vector(search_index, "vector", chunk_index=0, preview=_joined(LINES))
 
     body = _search(api, "moved")
 
@@ -260,18 +257,11 @@ def test_spec_addon_136_i1_every_other_screen_text_passage_has_all_three_null(
         assert passage["kind"] == "screen_text", file_id
         assert passage["keyword"] is True, file_id
         keyword_null[file_id] = passage
-    vector_passages = [
-        p for p in _passages(body, "vector") if p["kind"] == "screen_text"
-    ]
-    assert vector_passages, "the vector-only file must still give a passage"
-    assert all(p["keyword"] is False for p in vector_passages)
 
     (good,) = _passages(body, "good")
     assert _line_fields(good) == (Q1, [0.4167, 0.625], _frame_url("good", "10.000"))
     for file_id, passage in keyword_null.items():
         assert _line_fields(passage) == (None, None, None), file_id
-    for passage in vector_passages:
-        assert _line_fields(passage) == (None, None, None)
 
 
 def test_spec_addon_136_step_6_the_answer_is_otherwise_what_it_is_without_the_lines(

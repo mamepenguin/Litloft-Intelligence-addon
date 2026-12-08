@@ -199,7 +199,8 @@ def _seed_text_only(index) -> dict:
     expected = {}
     for n, etype in enumerate(("whisper", "tfidf_keywords", "text_content")):
         file_id = f"t{n}"
-        index.add_file(file_id)
+        mime = "text/plain" if etype == "text_content" else "video/mp4"
+        index.add_file(file_id, mime_type=mime)
         vec = random_vector(index.dim("vec_text"), 500 + n)
         index.add_embedding(f"e_{file_id}", file_id, etype, "vec_text")
         index.put_vector("vec_text", f"e_{file_id}", vec)
