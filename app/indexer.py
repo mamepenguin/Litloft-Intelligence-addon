@@ -1883,11 +1883,12 @@ class IndexManager:
 
                     if indexed.drive != previous_drive and is_clip_drive_keyed(session):
                         session.flush()
+                        # Not a join with vec_clip: vec0 answers that by scanning
+                        # every row of the table, while an id is a point read.
                         frame_rows = session.execute(
                             sql_text(
-                                "SELECT v.embedding_id, v.embedding_type "
-                                "FROM vec_clip v JOIN embeddings e "
-                                "ON e.id = v.embedding_id WHERE e.file_id = :f"
+                                "SELECT id, embedding_type FROM embeddings "
+                                "WHERE file_id = :f AND vector_table = 'vec_clip'"
                             ),
                             {"f": file_id},
                         ).fetchall()
