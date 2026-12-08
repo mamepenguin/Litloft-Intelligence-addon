@@ -89,7 +89,7 @@ def world(monkeypatch, tmp_path, make_settings, pil):
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
         conn.execute(text(
-            "CREATE TABLE vec_clip (embedding_id TEXT PRIMARY KEY, embedding_type TEXT, vector BLOB)"
+            "CREATE TABLE vec_clip (embedding_id TEXT PRIMARY KEY, embedding_type TEXT, drive TEXT, vector BLOB)"
         ))
     Session = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -246,8 +246,10 @@ def add_old_rows(w, file_id, kinds=("clip", "clip_thumbnail"), count=2):
                     timestamp_start=float(n) if kind == "clip" else None,
                 ))
                 s.execute(
-                    text("INSERT INTO vec_clip(embedding_id, embedding_type, vector) VALUES (:i, :t, :v)"),
-                    {"i": row_id, "t": kind, "v": np.ones(512, dtype=np.float32).tobytes()},
+                    text("INSERT INTO vec_clip(embedding_id, embedding_type, drive, vector) "
+                         "VALUES (:i, :t, :d, :v)"),
+                    {"i": row_id, "t": kind, "d": "family",
+                     "v": np.ones(512, dtype=np.float32).tobytes()},
                 )
         s.commit()
 

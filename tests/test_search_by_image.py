@@ -152,22 +152,29 @@ class World:
                 for f, v in self._files.items()
             ])
             s.add_all(self._embeddings)
+        file_of = {e.id: e.file_id for e in self._embeddings}
         for table in ("vec_clip", "vec_text"):
             dim = self.index.dim(table)
             rows = [
                 {
                     "i": e, "t": t,
                     "v": at_distance(dim, _distance(score), n + 1).astype(np.float32).tobytes(),
+                    **({"d": self._files[file_of[e]]["drive"]} if table == "vec_clip" else {}),
                 }
                 for n, (tb, e, t, score) in enumerate(self._vectors) if tb == table
             ]
             if rows:
+                columns = (
+                    "embedding_id, embedding_type, drive, vector"
+                    if table == "vec_clip"
+                    else "embedding_id, embedding_type, vector"
+                )
+                values = (
+                    ":i, :t, :d, :v" if table == "vec_clip" else ":i, :t, :v"
+                )
                 with self.index.engine.begin() as conn:
                     conn.execute(
-                        text(
-                            f"INSERT INTO {table}(embedding_id, embedding_type, vector) "
-                            "VALUES (:i, :t, :v)"
-                        ),
+                        text(f"INSERT INTO {table}({columns}) VALUES ({values})"),
                         rows,
                     )
         self._files.clear()
@@ -573,7 +580,7 @@ class TestScenes:
 
     def test_spec_addon_049_i4_partial_when_a_full_knn_ends_at_or_above_the_floor(self, client, world, models):
         for i in range(4096):
-            world.frame(f"crowd{i}", 10.0, 0.99, drive=OTHER)
+            world.frame(f"crowd{i}", 10.0, 0.99)
         world.frame("own", 10.0, 0.80)
 
         body = _ok(ask(client, world))
@@ -583,7 +590,7 @@ class TestScenes:
     def test_spec_addon_049_i4_not_partial_when_a_full_knn_ends_below_the_floor(self, client, world, models):
         world.frame("own", 10.0, 0.90)
         for i in range(4100):
-            world.frame(f"crowd{i}", 10.0, 0.40, drive=OTHER)
+            world.frame(f"crowd{i}", 10.0, 0.40)
 
         body = _ok(ask(client, world))
 
@@ -592,7 +599,7 @@ class TestScenes:
 
     def test_spec_addon_049_i4_not_partial_when_the_knn_is_not_full(self, client, world, models):
         for i in range(100):
-            world.frame(f"crowd{i}", 10.0, 0.99, drive=OTHER)
+            world.frame(f"crowd{i}", 10.0, 0.99)
         world.frame("own", 10.0, 0.80)
 
         body = _ok(ask(client, world))

@@ -93,15 +93,15 @@ class World:
         if rows:
             with self.index.engine.begin() as conn:
                 conn.execute(
-                    text("INSERT INTO vec_clip(embedding_id, embedding_type, vector) "
-                         "VALUES (:i, :t, :v)"),
+                    text("INSERT INTO vec_clip(embedding_id, embedding_type, drive, vector) "
+                         "VALUES (:i, :t, :d, :v)"),
                     [
                         {
-                            "i": e, "t": t,
+                            "i": e, "t": t, "d": files[f]["drive"],
                             "v": at_distance(self.dim, _distance(s), n)
                             .astype(np.float32).tobytes(),
                         }
-                        for n, (e, _, t, s) in enumerate(rows)
+                        for n, (e, f, t, s) in enumerate(rows)
                     ],
                 )
         self._rows.clear()

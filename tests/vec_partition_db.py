@@ -125,15 +125,24 @@ class SearchIndex:
 
     def put_vector(
         self, table: str, emb_id: str, vector: np.ndarray, partition: str | None = "omit",
+        drive: str | None = "omit",
     ) -> None:
         """Insert a vec row. ``partition="omit"`` leaves the partition column out,
-        as code that predates the column does."""
+        as code that predates the column does; the same for ``drive``."""
         blob = np.asarray(vector, dtype=np.float32).tobytes()
         with self.engine.begin() as conn:
             if partition == "omit":
                 conn.execute(
                     text(f"INSERT INTO {table}(embedding_id, vector) VALUES (:i, :v)"),
                     {"i": emb_id, "v": blob},
+                )
+            elif drive != "omit":
+                conn.execute(
+                    text(
+                        f"INSERT INTO {table}(embedding_id, embedding_type, drive, vector) "
+                        "VALUES (:i, :t, :d, :v)"
+                    ),
+                    {"i": emb_id, "t": partition, "d": drive, "v": blob},
                 )
             else:
                 conn.execute(
@@ -175,6 +184,21 @@ class SearchIndex:
             ])
         with self.engine.begin() as conn:
             for table in {r[5] for r in rows}:
+                if table == "vec_clip":
+                    conn.execute(
+                        text(
+                            "INSERT INTO vec_clip(embedding_id, embedding_type, drive, vector) "
+                            "VALUES (:i, :t, :d, :v)"
+                        ),
+                        [
+                            {
+                                "i": e, "t": t, "d": files[f][0],
+                                "v": np.asarray(v, dtype=np.float32).tobytes(),
+                            }
+                            for f, _, _, e, t, tb, v in rows if tb == table
+                        ],
+                    )
+                    continue
                 conn.execute(
                     text(
                         f"INSERT INTO {table}(embedding_id, embedding_type, vector) "

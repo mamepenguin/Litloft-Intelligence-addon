@@ -108,6 +108,7 @@ def _vector(
         table, emb_id,
         at_distance(index.dim(table), _distance(score), axis),
         partition=etype,
+        drive=DRIVE if table == "vec_clip" else "omit",
     )
 
 
