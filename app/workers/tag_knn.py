@@ -179,7 +179,7 @@ def _query_nearest_file_ids(
             # to give.
             break
 
-    return sorted(scores.items(), key=lambda x: x[1], reverse=True)[:k]
+    return sorted(scores.items(), key=lambda x: (-x[1], x[0]))[:k]
 
 
 def _load_tags_for_files(
