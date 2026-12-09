@@ -6,6 +6,22 @@ import numpy as np
 import pytest
 
 from app.workers import tag_knn
+from tests.vec_partition_db import at_distance, search_index, unit  # noqa: F401
+
+
+def test_equal_scores_at_the_k_cut_are_ordered_by_file_id(search_index):  # noqa: F811
+    dim = search_index.dim("vec_clip")
+    search_index.add_many([
+        ("src", "home", True, "e0src", "clip_thumbnail", "vec_clip", unit(dim, 0)),
+        ("zz", "home", True, "e1zz", "clip_thumbnail", "vec_clip",
+         at_distance(dim, 0.3, 1)),
+        ("aa", "home", True, "e2aa", "clip_thumbnail", "vec_clip",
+         at_distance(dim, 0.3, 2)),
+    ])
+
+    neighbours = tag_knn._query_nearest_file_ids(unit(dim, 0), "src", 2, "home")
+
+    assert [file_id for file_id, _ in neighbours] == ["aa", "zz"]
 
 
 class TestRecommendTagsBySimilarity:

@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from sqlalchemy import text as sql_text
 
 from app.database import get_search_db_read, get_search_engine
+from app.embedding_lookup import embeddings_by_id, files_by_id
+from app.models import Embedding, IndexedFile
 from app.search import _l2_to_cosine_similarity, _scoped_vector_rows
 from app.workers.embedder import embed_query
 
@@ -131,19 +133,26 @@ async def coarse_retrieve(
                 rows = []
             else:
                 with engine.connect() as conn:
-                    fetched = conn.execute(
-                        sql_text(
-                            "SELECT e.id, e.file_id FROM embeddings e "
-                            "JOIN indexed_files i ON i.file_id = e.file_id "
-                            "WHERE e.id IN (SELECT value FROM json_each(:ids)) "
-                            "AND i.drive = :drive AND i.active = 1"
-                        ),
-                        {
-                            "ids": json.dumps([eid for eid, _ in scoped]),
-                            "drive": drive,
-                        },
-                    ).fetchall()
-                file_by_embedding = {eid: fid for eid, fid in fetched}
+                    found = embeddings_by_id(
+                        conn,
+                        (eid for eid, _ in scoped),
+                        Embedding.id,
+                        Embedding.file_id,
+                    )
+                    visible_files = {
+                        file_id
+                        for file_id, file_drive, active in files_by_id(
+                            conn,
+                            {file_id for _, file_id in found},
+                            IndexedFile.file_id,
+                            IndexedFile.drive,
+                            IndexedFile.active,
+                        )
+                        if file_drive == drive and active
+                    }
+                file_by_embedding = {
+                    eid: file_id for eid, file_id in found if file_id in visible_files
+                }
                 rows = [
                     (file_by_embedding[eid], distance)
                     for eid, distance in scoped
