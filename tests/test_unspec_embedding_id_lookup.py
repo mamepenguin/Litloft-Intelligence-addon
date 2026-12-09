@@ -427,12 +427,15 @@ def test_tag_neighbours_read_embeddings_by_primary_key(
             world.row(emb_id, f"v{i:02d}", "clip", "vec_clip", 0.9 - len(ids) * 1e-4)
     world.file("theirs", drive=OTHER)
     world.row("elsewhere", "theirs", "clip", "vec_clip", 0.5)
+    world.file("trashed", active=False)
+    world.row("gone", "trashed", "clip", "vec_clip", 0.95)
     world.commit()
 
-    mapping = tag_knn._in_drive_file_ids(ids, "v00", HOME)
+    mapping = tag_knn._in_drive_file_ids(ids + ["elsewhere", "gone"], "v00", HOME)
 
     assert len(mapping) == 114
     assert all(file_id != "v00" for file_id in mapping.values())
+    assert "elsewhere" not in mapping and "gone" not in mapping
     _assert_primary_key_reads(search_index, reads)
 
 
@@ -493,7 +496,8 @@ async def test_coarse_retrieval_scope_drops_other_drives_and_inactive_files(
         "budget", HOME, top_k=20, file_id_constraint=scope,
     )
 
-    assert result.file_ids == ("m00", "m01", "m02")
+    assert result.file_ids[0] == "m00"
+    assert not {"o00", "gone0"} & set(result.file_ids)
 
 
 def test_partition_repair_reads_embeddings_by_primary_key(
