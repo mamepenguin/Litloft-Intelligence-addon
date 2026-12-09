@@ -306,6 +306,41 @@ def test_scoped_text_search_reads_embeddings_by_primary_key(
     _assert_primary_key_reads(search_index, reads)
 
 
+def test_scoped_text_search_drops_rows_outside_the_scope_however_near(
+    search_index, monkeypatch,  # noqa: F811
+):
+    """The widened KNN window holds nearer rows outside the scope; only the
+    scope filter keeps them out of the answer."""
+    _use_search_config(
+        monkeypatch, min_score_text=-1.0, score_cutoff_margin=0.1,
+    )
+    monkeypatch.setattr(search_mod, "_SCOPE_EXACT_ROWS", 10)
+    world = World(search_index)
+    for i in range(40):
+        world.file(f"out{i:02d}", file_type="document")
+        for j in range(5):
+            world.row(
+                f"x{i:02d}{j}", f"out{i:02d}", "text_content", "vec_text",
+                0.99 - (i * 5 + j) * 0.0001,
+            )
+    scope = []
+    for i in range(8):
+        world.file(f"d{i:02d}", file_type="document")
+        scope.append(f"d{i:02d}")
+        for j in range(5):
+            world.row(
+                f"tx{i:02d}{j}", f"d{i:02d}", "text_content", "vec_text",
+                0.50 - (i * 5 + j) * 0.001,
+            )
+    world.commit()
+
+    matches = search_mod._vector_search_text(
+        unit(world.text_dim, 0), 50, file_id_constraint=scope,
+    )
+
+    assert [m.file_id for m in matches] == [f"d{i // 5:02d}" for i in range(40)]
+
+
 def test_document_search_reads_embeddings_by_primary_key(
     search_index, reads, monkeypatch,  # noqa: F811
 ):
@@ -426,6 +461,39 @@ async def test_coarse_retrieval_scope_reads_embeddings_by_primary_key(
 
     assert result.file_ids == ("m00", "m01", "m02", "m03")
     _assert_primary_key_reads(search_index, reads)
+
+
+async def test_coarse_retrieval_scope_drops_other_drives_and_inactive_files(
+    search_index, monkeypatch,  # noqa: F811
+):
+    """A scope is a file list, not a visibility grant: a nearer candidate of
+    another drive or of an inactive file still belongs to nobody here."""
+    monkeypatch.setattr(search_mod, "_SCOPE_EXACT_ROWS", 10)
+    monkeypatch.setattr(
+        cr_mod, "embed_query", lambda _query: unit(search_index.dim("vec_text"), 0),
+    )
+    world = World(search_index)
+    world.file("o00", drive=OTHER, file_type="document")
+    for j in range(4):
+        world.row(f"ot{j}", "o00", "metadata", "vec_text", 0.99 - j * 0.0001)
+    world.file("gone0", active=False, file_type="document")
+    for j in range(4):
+        world.row(f"gt{j}", "gone0", "metadata", "vec_text", 0.98 - j * 0.0001)
+    for i in range(4):
+        world.file(f"m{i:02d}", file_type="document")
+        for j in range(5):
+            world.row(
+                f"mt{i:02d}{j}", f"m{i:02d}", "metadata", "vec_text",
+                0.50 - (i * 5 + j) * 0.001,
+            )
+    world.commit()
+    scope = ["o00", "gone0", "m00", "m01", "m02", "m03"]
+
+    result = await cr_mod.coarse_retrieve(
+        "budget", HOME, top_k=20, file_id_constraint=scope,
+    )
+
+    assert result.file_ids == ("m00", "m01", "m02")
 
 
 def test_partition_repair_reads_embeddings_by_primary_key(
