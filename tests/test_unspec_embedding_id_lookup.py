@@ -357,6 +357,28 @@ def test_visible_neighbours_reads_embeddings_by_primary_key(
     _assert_primary_key_reads(search_index, reads)
 
 
+def test_similar_files_with_equal_scores_are_ordered_by_file_id(search_index):  # noqa: F811
+    """Equal scores must not be ordered by the order a lookup reads rows in."""
+    dim = search_index.dim("vec_clip")
+    rows = [("src", HOME, True, "e_src", "clip_thumbnail", "vec_clip", unit(dim, 0))]
+    tied = ["zz", "0b", "aa", "0X"]
+    rows += [
+        (name, HOME, True, f"e_t{9 - sorted(tied).index(name)}", "clip_thumbnail", "vec_clip",
+         at_distance(dim, 0.30, i))
+        for i, name in enumerate(tied)
+    ]
+    rows += [
+        (f"c{i}", HOME, True, f"e_c{i}", "clip_thumbnail", "vec_clip",
+         at_distance(dim, 0.34 + 0.02 * i, 10 + i))
+        for i in range(6)
+    ]
+    search_index.add_many(rows)
+
+    results = search_mod._find_similar_by_embedding("src", "clip_thumbnail", 10, HOME)
+
+    assert [r["file_id"] for r in results[:4]] == sorted(tied)
+
+
 def test_tag_neighbours_read_embeddings_by_primary_key(
     search_index, reads,  # noqa: F811
 ):

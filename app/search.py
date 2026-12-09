@@ -3452,9 +3452,7 @@ def _find_similar_by_embedding(
 
     # Build results sorted by score
     results: list[dict] = []
-    for fid, score in sorted(
-        file_best_score.items(), key=lambda x: x[1], reverse=True
-    ):
+    for fid, score in sorted(file_best_score.items(), key=lambda x: (-x[1], x[0])):
         f = files.get(fid)
         if f is None:
             continue
