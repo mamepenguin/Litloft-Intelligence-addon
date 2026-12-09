@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy import text as sql_text
 
 from app.database import get_search_db_read, get_search_engine
+from app.embedding_lookup import embeddings_by_id, files_by_id
 from app.models import Embedding, IndexedFile
 from app.schemas import SceneSegment, SceneSegmentsResponse
 from app.search import _CLIP_DRIVE_FETCH_MAX, _l2_to_cosine_similarity
@@ -87,13 +88,31 @@ def _seeds(query_vector, drive: str) -> tuple[list[_Seed], int, float | None]:
     scores = {row[0]: _l2_to_cosine_similarity(row[1]) for row in rows}
     seeds: dict[str, _Seed] = {}
     with get_search_db_read() as session:
-        for chunk in _chunks(list(scores), _IN_CHUNK):
-            found = session.execute(
-                select(Embedding.id, Embedding.file_id, Embedding.timestamp_start)
-                .join(IndexedFile, IndexedFile.file_id == Embedding.file_id)
-                .where(Embedding.id.in_(chunk), *_eligible(drive))
-            ).all()
-            for emb_id, file_id, timestamp in found:
+        found = [
+            (emb_id, file_id, timestamp)
+            for emb_id, file_id, timestamp, etype in embeddings_by_id(
+                session,
+                list(scores),
+                Embedding.id,
+                Embedding.file_id,
+                Embedding.timestamp_start,
+                Embedding.embedding_type,
+            )
+            if etype == "clip" and timestamp is not None
+        ]
+        eligible = {
+            file_id
+            for file_id, file_drive, active in files_by_id(
+                session,
+                {file_id for _, file_id, _ in found},
+                IndexedFile.file_id,
+                IndexedFile.drive,
+                IndexedFile.active,
+            )
+            if file_drive == drive and active
+        }
+        for emb_id, file_id, timestamp in found:
+            if file_id in eligible:
                 seeds[emb_id] = _Seed(file_id, timestamp, scores[emb_id])
     ordered = [seeds[i] for i in scores if i in seeds]
     last_score = _l2_to_cosine_similarity(rows[-1][1]) if rows else None

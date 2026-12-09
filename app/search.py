@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from app.database import get_search_db, get_search_db_read, get_search_engine, validate_vector_table
 from app.document_sections import EPUB_MIME, load_section_titles
+from app.embedding_lookup import embeddings_by_id, files_by_id
 from app.exact_search import _ascii_lower
 from app.extractors.base import ContentExtractor
 from app.file_kind import apply_kind_filter
@@ -567,10 +568,8 @@ def _scoped_vector_rows(
     type_sql, type_params = _scope_type_sql(allowed_types, excluded_types)
     type_params = {"table": table, **type_params}
     frame_sql = ""
-    frame_visible_sql = ""
     if exclude_frame_text:
         frame_sql = " AND NOT " + frame_text_row_sql("embeddings")
-        frame_visible_sql = " AND NOT " + frame_text_row_sql("e")
 
     with engine.connect() as conn:
         count = conn.execute(
@@ -621,22 +620,38 @@ def _scoped_vector_rows(
         if not rows:
             return []
         with engine.connect() as conn:
-            visible = {
-                row[0]
-                for row in conn.execute(
-                    sql_text(
-                        "SELECT e.id FROM embeddings e WHERE "
-                        "e.id IN (SELECT value FROM json_each(:ids)) "
-                        "AND e.file_id IN (SELECT value FROM json_each(:scope)) "
-                        "AND e.vector_table = :table" + type_sql + frame_visible_sql
-                    ),
-                    {
-                        "ids": json.dumps([row[0] for row in rows]),
-                        "scope": scope_json,
-                        **type_params,
-                    },
-                ).fetchall()
-            }
+            found = embeddings_by_id(
+                conn,
+                (row[0] for row in rows),
+                Embedding.id,
+                Embedding.file_id,
+                Embedding.vector_table,
+                Embedding.embedding_type,
+            )
+            in_scope = set(scope)
+            visible_rows = [
+                (emb_id, file_id, etype)
+                for emb_id, file_id, vector_table, etype in found
+                if file_id in in_scope
+                and vector_table == table
+                and (allowed_types is None or etype in allowed_types)
+                and etype not in excluded_types
+            ]
+            if exclude_frame_text:
+                file_types = dict(
+                    files_by_id(
+                        conn,
+                        {file_id for _, file_id, _ in visible_rows},
+                        IndexedFile.file_id,
+                        IndexedFile.file_type,
+                    )
+                )
+                visible_rows = [
+                    (emb_id, file_id, etype)
+                    for emb_id, file_id, etype in visible_rows
+                    if derived_partition(etype, file_types.get(file_id)) != FRAME_TEXT
+                ]
+            visible = {emb_id for emb_id, _, _ in visible_rows}
         kept = [(row[0], row[1]) for row in rows if row[0] in visible][:limit]
         if len(kept) >= limit or len(rows) < asked:
             break
@@ -885,16 +900,22 @@ def _drive_thumbnail_neighbours(
         if not rows:
             return []
         with get_search_db_read() as session:
-            visible = {
-                emb_id
-                for (emb_id,) in session.query(Embedding.id)
-                .join(IndexedFile, IndexedFile.file_id == Embedding.file_id)
-                .filter(
-                    Embedding.id.in_([row[0] for row in rows]),
-                    IndexedFile.drive == drive,
-                    IndexedFile.active.is_(True),
+            found = embeddings_by_id(
+                session, (row[0] for row in rows), Embedding.id, Embedding.file_id,
+            )
+            visible_files = {
+                file_id
+                for file_id, file_drive, active in files_by_id(
+                    session,
+                    {file_id for _, file_id in found},
+                    IndexedFile.file_id,
+                    IndexedFile.drive,
+                    IndexedFile.active,
                 )
-                .all()
+                if file_drive == drive and active
+            }
+            visible = {
+                emb_id for emb_id, file_id in found if file_id in visible_files
             }
         kept = [(row[0], row[1]) for row in rows if row[0] in visible][:limit]
         if len(kept) >= limit or len(rows) < asked:
@@ -1263,18 +1284,25 @@ def _drive_text_neighbours(
         if not rows:
             return []
         with get_search_db_read() as session:
-            visible = {
-                emb_id
-                for (emb_id,) in session.query(Embedding.id)
-                .join(IndexedFile, IndexedFile.file_id == Embedding.file_id)
-                .filter(
-                    Embedding.id.in_([row[0] for row in rows]),
-                    IndexedFile.drive == drive,
-                    IndexedFile.active.is_(True),
-                    IndexedFile.file_type != "image",
-                    IndexedFile.file_type != "video",
+            found = embeddings_by_id(
+                session, (row[0] for row in rows), Embedding.id, Embedding.file_id,
+            )
+            visible_files = {
+                file_id
+                for file_id, file_drive, active, file_type in files_by_id(
+                    session,
+                    {file_id for _, file_id in found},
+                    IndexedFile.file_id,
+                    IndexedFile.drive,
+                    IndexedFile.active,
+                    IndexedFile.file_type,
                 )
-                .all()
+                if file_drive == drive
+                and active
+                and file_type not in ("image", "video")
+            }
+            visible = {
+                emb_id for emb_id, file_id in found if file_id in visible_files
             }
         kept = [(row[0], row[1]) for row in rows if row[0] in visible][:limit]
         if len(kept) >= limit or len(rows) < asked:
@@ -3157,21 +3185,35 @@ def _visible_neighbours(
     Rows of another type, of the source, of inactive files and of other
     drives are dropped.
     """
-    query = (
-        session.query(Embedding.id, Embedding.file_id)
-        .join(IndexedFile, IndexedFile.file_id == Embedding.file_id)
-        .filter(
-            Embedding.id.in_(embedding_ids),
-            Embedding.embedding_type == embedding_type,
-            Embedding.file_id != source_file_id,
-            IndexedFile.active.is_(True),
+    visible_rows = [
+        (emb_id, file_id)
+        for emb_id, file_id, etype in embeddings_by_id(
+            session,
+            embedding_ids,
+            Embedding.id,
+            Embedding.file_id,
+            Embedding.embedding_type,
         )
-    )
-    if drive:
-        query = query.filter(IndexedFile.drive == drive)
-    if derived_partition(embedding_type, "video") == FRAME_TEXT:
-        query = query.filter(IndexedFile.file_type != "video")
-    return query.all()
+        if etype == embedding_type and file_id != source_file_id
+    ]
+    wanted_files = {
+        file_id
+        for file_id, file_drive, active, file_type in files_by_id(
+            session,
+            {file_id for _, file_id in visible_rows},
+            IndexedFile.file_id,
+            IndexedFile.drive,
+            IndexedFile.active,
+            IndexedFile.file_type,
+        )
+        if active
+        and (not drive or file_drive == drive)
+        and (
+            derived_partition(embedding_type, "video") != FRAME_TEXT
+            or file_type != "video"
+        )
+    }
+    return [row for row in visible_rows if row[1] in wanted_files]
 
 
 def _find_similar_by_embedding(

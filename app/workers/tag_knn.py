@@ -27,6 +27,7 @@ import numpy as np
 from sqlalchemy import text as sql_text
 
 from app.database import get_litloft_db, get_search_db_read, get_search_engine
+from app.embedding_lookup import embeddings_by_id, files_by_id
 from app.models import Embedding, IndexedFile
 from app.workers.clip_concepts import load_file_clip_vectors
 
@@ -99,18 +100,25 @@ def _in_drive_file_ids(
         return {}
 
     with get_search_db_read() as session:
-        rows = (
-            session.query(Embedding.id, Embedding.file_id)
-            .join(IndexedFile, IndexedFile.file_id == Embedding.file_id)
-            .filter(
-                Embedding.id.in_(embedding_ids),
-                Embedding.file_id != source_file_id,
-                IndexedFile.drive == drive,
-                IndexedFile.active.is_(True),
-            )
-            .all()
+        found = embeddings_by_id(
+            session, embedding_ids, Embedding.id, Embedding.file_id,
         )
-    return {embedding_id: file_id for embedding_id, file_id in rows}
+        visible_files = {
+            file_id
+            for file_id, file_drive, active in files_by_id(
+                session,
+                {file_id for _, file_id in found},
+                IndexedFile.file_id,
+                IndexedFile.drive,
+                IndexedFile.active,
+            )
+            if file_drive == drive and active
+        }
+    return {
+        embedding_id: file_id
+        for embedding_id, file_id in found
+        if file_id != source_file_id and file_id in visible_files
+    }
 
 
 def _query_nearest_file_ids(
