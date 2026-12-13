@@ -113,6 +113,20 @@ def frame_segments(rows: Iterable[Any]) -> list[FrameSegment]:
     return out
 
 
+def new_lines(segment: FrameSegment) -> list[str]:
+    """The segment's stripped, non-empty lines in their order, each once.
+
+    A line in the segment's ``repeated`` set is left out.
+    """
+    kept: list[str] = []
+    for part in segment.text.split("\n"):
+        line = part.strip()
+        if not line or line in segment.repeated or line in kept:
+            continue
+        kept.append(line)
+    return kept
+
+
 def line_at(text: str, at: int) -> str | None:
     """The stripped line whose own characters contain ``at``.
 

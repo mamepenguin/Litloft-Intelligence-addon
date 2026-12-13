@@ -414,6 +414,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         idf_backfill_loop(), name="idf_backfill"
     )
 
+    from app.frame_text_backfill import frame_text_backfill_loop
+
+    frame_text_backfill_task = asyncio.create_task(
+        frame_text_backfill_loop(), name="frame_text_backfill"
+    )
+
     from app.workers.followup import FollowupWorker
 
     followup_worker = FollowupWorker()
@@ -427,6 +433,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     idf_backfill_task.cancel()
     try:
         await idf_backfill_task
+    except asyncio.CancelledError:
+        pass
+    frame_text_backfill_task.cancel()
+    try:
+        await frame_text_backfill_task
     except asyncio.CancelledError:
         pass
     pickup_task.cancel()

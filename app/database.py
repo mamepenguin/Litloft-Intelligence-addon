@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session, declarative_base, sessionmaker
 from app.config import settings
 from app.vec_partition import (
     FRAME_TABLE,
+    compact_vec_text as _vec_text_compact,
     frame_table_ddl,
     insert_vector_sql,
     is_partitioned as _vec_is_partitioned,
@@ -140,6 +141,7 @@ def init_search_db() -> None:
         _migrate_video_visual_scenes_if_needed(conn)
         _migrate_ocr_indexed_column(conn)
         _migrate_frame_page_ocr_columns(conn)
+        _migrate_frame_text_vector_rule_column(conn)
         _migrate_frame_scan_column(conn)
         _migrate_loft_columns(conn)
 
@@ -169,6 +171,7 @@ def init_search_db() -> None:
     _migrate_image_clip_to_clip_thumbnail()
     _migrate_vec_partition_if_needed()
     _vec_frame_text_split(_search_engine, _resolve_search_db_path())
+    _vec_text_compact(_search_engine, _resolve_search_db_path())
     _vec_clip_drive_rebuild(_search_engine, _resolve_search_db_path())
     _vec_clip_frame_chunk_rebuild(_search_engine, _resolve_search_db_path())
     _vec_clip_frame_move(_search_engine, _resolve_search_db_path())
@@ -1209,6 +1212,23 @@ def _migrate_ocr_indexed_column(conn: object) -> None:
                 "ON indexed_files(ocr_indexed)"
             )
         )
+
+
+def _migrate_frame_text_vector_rule_column(conn: object) -> None:
+    """Add the rule a video's frame-text vectors were built under.
+
+    Idempotent: an existing column keeps its values.
+    """
+    cols = {
+        row[1]
+        for row in conn.execute(
+            text("PRAGMA table_info(indexed_files)")
+        ).fetchall()
+    }
+    if "frame_text_vector_rule" not in cols:
+        conn.execute(text(
+            "ALTER TABLE indexed_files ADD COLUMN frame_text_vector_rule INTEGER"
+        ))
 
 
 def _migrate_frame_scan_column(conn: object) -> None:

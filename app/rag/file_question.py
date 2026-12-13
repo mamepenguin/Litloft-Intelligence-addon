@@ -11,6 +11,7 @@ rank order while they fit, and sent in file order with ``partial`` set.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import logging
 import math
 import os
@@ -466,6 +467,34 @@ def _without_markers(text: str) -> str:
         text = stripped
 
 
+@dataclass(frozen=True)
+class _Covering:
+    starts: tuple[float, ...]
+    ids: tuple[str, ...]
+
+
+def _covering_order(embeddings: Sequence[Any]) -> _Covering:
+    """Each distinct start in ascending order, with the id preferred there."""
+    best: dict[float, tuple[float, str]] = {}
+    for row in embeddings:
+        if row[2] is None:
+            continue
+        start = float(row[2])
+        key = (math.inf if row[1] is None else int(row[1]), row[0])
+        if start not in best or key < best[start]:
+            best[start] = key
+    starts = tuple(sorted(best))
+    return _Covering(starts, tuple(best[start][1] for start in starts))
+
+
+def _covering_id(covering: _Covering, start: float | None) -> str | None:
+    """The id of the embedding covering a row that starts at ``start``."""
+    if start is None:
+        return None
+    at = bisect.bisect_right(covering.starts, start)
+    return covering.ids[at - 1] if at else None
+
+
 def load_material(
     file_id: str, drive: str, question: str, *,
     budget: int | None = None,
@@ -562,7 +591,7 @@ def load_material(
         ).fetchall()
         text_embeddings = session.execute(
             sql_text(
-                "SELECT id, chunk_index FROM embeddings "
+                "SELECT id, chunk_index, timestamp_start FROM embeddings "
                 "WHERE file_id = :fid AND embedding_type = 'text_content' "
                 "AND vector_table = 'vec_text'"
             ),
@@ -598,6 +627,7 @@ def load_material(
     by_chunk = {
         int(row[1]): row[0] for row in text_embeddings if row[1] is not None
     }
+    covering = _covering_order(text_embeddings)
 
     rows: list[_Row] = []
     # Every row with a span, in file order; the rows below are those of them a
@@ -638,7 +668,7 @@ def load_material(
             row = _Row(
                 text="" if filtered is None else filtered,
                 position={"seconds": start},
-                embedding_id=by_chunk.get(index),
+                embedding_id=_covering_id(covering, start),
                 order=order,
                 start=None if start is None else float(start),
                 end=frame_ends.get(index),
