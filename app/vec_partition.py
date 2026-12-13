@@ -5,7 +5,8 @@ sqlite-vec partition key, so a ``MATCH`` constrained to one type scans only that
 type's rows. These helpers are the one place that knows the schema: the DDL, how
 a row is written with its partition value, the one-time migration of an
 unpartitioned table, the one-time split of a video's frame text into its own
-partition, and the repair of rows stored without a partition value.
+partition, the startup compaction of the table's dead slots, and the repair of
+rows stored without a partition value.
 """
 
 from __future__ import annotations
@@ -74,6 +75,11 @@ _REPAIR_BATCH = 500
 
 #: Page cache for the frame-text split, in KiB as ``PRAGMA cache_size`` takes it.
 _SPLIT_CACHE_KIB = -524288
+
+#: Dead slots ``vec_text`` needs before a rewrite pays for its copy: sqlite-vec
+#: never frees a deleted row's slot and never reuses one.
+_COMPACT_MIN_DEAD_SLOTS = 100_000
+_COMPACT_DEAD_SLOT_SHARE = 0.10
 
 
 def vec_table_ddl(
@@ -612,6 +618,88 @@ def _vec_dim(conn: sqlite3.Connection, table: str) -> int:
     if match is None:
         raise RuntimeError(f"vec partition: no float[N] column in {table}")
     return int(match.group(1))
+
+
+# ---------------------------------------------------------------------------
+# Startup compaction of vec_text
+# ---------------------------------------------------------------------------
+
+
+def compact_vec_text(engine: Engine, db_path: str) -> None:
+    """Rewrite ``vec_text`` without its dead slots when they dominate the table.
+
+    Runs on a raw connection in autocommit mode with an explicit BEGIN for the
+    same reason the other rebuilds do: DDL must roll back with the copy. A
+    refusal or a failure is logged and returns, leaving the next start to retry.
+    """
+    if os.environ.get("INTELLIGENCE_SEARCH_DB_PATH", "").strip():
+        return
+    raw = engine.raw_connection()
+    try:
+        dbapi: sqlite3.Connection = raw.driver_connection
+        previous = dbapi.isolation_level
+        dbapi.isolation_level = None
+        try:
+            _compact_text(dbapi, db_path)
+        except Exception:
+            logger.exception("vec text compact: failed")
+        finally:
+            dbapi.isolation_level = previous
+    finally:
+        raw.close()
+
+
+def _compact_text(conn: sqlite3.Connection, db_path: str) -> None:
+    try:
+        row = conn.execute(
+            "SELECT value FROM index_meta WHERE key = ?", (FRAME_TEXT_SPLIT_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return
+    if row is None or row[0] != "1":
+        return
+
+    allocated = int(conn.execute(
+        "SELECT COALESCE(SUM(size), 0) FROM vec_text_chunks"
+    ).fetchone()[0])
+    live = int(conn.execute("SELECT COUNT(*) FROM vec_text_rowids").fetchone()[0])
+    dead = allocated - live
+    if dead < _COMPACT_MIN_DEAD_SLOTS or dead < _COMPACT_DEAD_SLOT_SHARE * allocated:
+        return
+
+    dim = _vec_dim(conn, "vec_text")
+    estimated = live * dim * 4
+    required = _FREE_SPACE_FACTOR * estimated
+    free = shutil.disk_usage(Path(db_path).parent).free
+    if free < required:
+        logger.error(
+            "vec text compact: not enough free disk: free=%d required=%d",
+            free, required,
+        )
+        return
+
+    logger.info("vec text compact: start rows=%d dead=%d", live, dead)
+    started = time.monotonic()
+    previous_cache = conn.execute("PRAGMA cache_size").fetchone()[0]
+    conn.execute(f"PRAGMA cache_size = {_SPLIT_CACHE_KIB}")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            copied = _rebuild(conn, "vec_text", dim)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            _checkpoint(conn)
+            raise
+        _checkpoint(conn)
+    finally:
+        conn.execute(f"PRAGMA cache_size = {int(previous_cache)}")
+
+    logger.info(
+        "vec text compact: done rows_copied=%d elapsed=%.1fs",
+        copied, time.monotonic() - started,
+    )
 
 
 # ---------------------------------------------------------------------------

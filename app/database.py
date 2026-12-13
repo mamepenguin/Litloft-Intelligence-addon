@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session, declarative_base, sessionmaker
 from app.config import settings
 from app.vec_partition import (
     FRAME_TABLE,
+    compact_vec_text as _vec_text_compact,
     frame_table_ddl,
     insert_vector_sql,
     is_partitioned as _vec_is_partitioned,
@@ -170,6 +171,7 @@ def init_search_db() -> None:
     _migrate_image_clip_to_clip_thumbnail()
     _migrate_vec_partition_if_needed()
     _vec_frame_text_split(_search_engine, _resolve_search_db_path())
+    _vec_text_compact(_search_engine, _resolve_search_db_path())
     _vec_clip_drive_rebuild(_search_engine, _resolve_search_db_path())
     _vec_clip_frame_chunk_rebuild(_search_engine, _resolve_search_db_path())
     _vec_clip_frame_move(_search_engine, _resolve_search_db_path())
