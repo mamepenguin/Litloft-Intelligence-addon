@@ -29,6 +29,7 @@ from app.vec_partition import (
     migrate_if_needed as _vec_partition_migrate,
     move_clip_frames as _vec_clip_frame_move,
     rebuild_clip_drive_partition as _vec_clip_drive_rebuild,
+    rebuild_clip_frame_chunks as _vec_clip_frame_chunk_rebuild,
     rebuild_frame_text_split as _vec_frame_text_split,
     rekey_vector as _rekey_vector,
     vec_table_ddl,
@@ -169,6 +170,7 @@ def init_search_db() -> None:
     _migrate_vec_partition_if_needed()
     _vec_frame_text_split(_search_engine, _resolve_search_db_path())
     _vec_clip_drive_rebuild(_search_engine, _resolve_search_db_path())
+    _vec_clip_frame_chunk_rebuild(_search_engine, _resolve_search_db_path())
     _vec_clip_frame_move(_search_engine, _resolve_search_db_path())
 
     # Migrate transcript_chunks for AI refine columns (idempotent).

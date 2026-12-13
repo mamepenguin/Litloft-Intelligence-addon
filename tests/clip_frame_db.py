@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 import app.database as database
 from app.models import Embedding, IndexedFile
+from app.vec_partition import frame_table_ddl
 from tests.clip_drive_db import FILE_DRIVE, HOME, NO_TYPE, NULL
 from tests.vec_partition_db import at_distance
 
@@ -147,11 +148,7 @@ def ensure_frame_table(index, dim: int | None = None) -> None:
     if has_frame_table(index):
         return
     dim = dim or index.dim("vec_clip")
-    index.sql(
-        f"CREATE VIRTUAL TABLE {FRAME_TABLE} USING vec0(embedding_id TEXT PRIMARY KEY, "
-        f"drive TEXT PARTITION KEY, vector int8[{dim}] distance_metric=l2, "
-        "+vector16 BLOB)"
-    )
+    index.sql(frame_table_ddl(dim))
 
 
 def frame_rows(index) -> dict[str, tuple[str | None, bytes, bytes]]:

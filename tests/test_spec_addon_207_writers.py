@@ -23,6 +23,7 @@ from sqlalchemy.orm import sessionmaker
 import app.config as config
 import app.database as database
 from app.models import Embedding
+from app.vec_partition import frame_table_ddl
 from app.workers import clip as clip_worker
 from tests.clip_drive_db import HOME, NULL, OTHER, THIRD, rows
 from tests.clip_frame_db import (
@@ -507,11 +508,7 @@ def test_spec_addon_207_item_14_a_frame_table_at_another_dimension_alone_trigger
     set_moved(search_index)
     if has_frame_table(search_index):
         search_index.sql(f"DROP TABLE {FRAME_TABLE}")
-    search_index.sql(
-        f"CREATE VIRTUAL TABLE {FRAME_TABLE} USING vec0(embedding_id TEXT PRIMARY KEY, "
-        f"drive TEXT PARTITION KEY, vector int8[{dim - 1}] distance_metric=l2, "
-        "+vector16 BLOB)"
-    )
+    search_index.sql(frame_table_ddl(dim - 1))
     search_index.add_file("vid", drive=HOME)
     search_index.add_embedding("old_frame", "vid", "clip", FRAME_TABLE)
     small = np.zeros(dim - 1, dtype=np.float32)
