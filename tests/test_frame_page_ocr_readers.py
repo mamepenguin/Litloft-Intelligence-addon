@@ -321,7 +321,7 @@ def test_spec_addon_066_i1_i2_landscape_reads_the_first_and_the_three_second_cha
         "ORDER BY chunk_index"
     )
     assert [(r[0], r[1], r[2], r[3]) for r in embeddings] == [
-        (0, None, 0.0, 6.0), (1, None, 6.0, 13.0),
+        (0, None, 0.0, 13.0),
     ]
     assert all(r[4].startswith("txt_vid1_") for r in embeddings)
     assert search_db.flag("vid1", "frame_ocr_read") == 1
@@ -556,7 +556,7 @@ def test_spec_addon_066_i3_an_embedding_failure_keeps_the_read_and_rebuilds_with
     assert len(search_db.rows(
         "SELECT id FROM embeddings WHERE file_id = 'vid1' "
         "AND embedding_type = 'text_content'"
-    )) == 2
+    )) == 1
 
 
 # ---------------------------------------------------------------------------

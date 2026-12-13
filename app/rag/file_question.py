@@ -466,6 +466,31 @@ def _without_markers(text: str) -> str:
         text = stripped
 
 
+def _covering_order(embeddings: Sequence[Any]) -> list[tuple[float, str]]:
+    """Each embedding's start and id, in covering preference order."""
+    rows = sorted(
+        (
+            (float(row[2]), math.inf if row[1] is None else int(row[1]), row[0])
+            for row in embeddings
+            if row[2] is not None
+        ),
+        key=lambda row: (-row[0], row[1], row[2]),
+    )
+    return [(start, embedding_id) for start, _chunk, embedding_id in rows]
+
+
+def _covering_id(
+    covering: Sequence[tuple[float, str]], start: float | None,
+) -> str | None:
+    """The id of the embedding covering a row that starts at ``start``."""
+    if start is None:
+        return None
+    for embedding_start, embedding_id in covering:
+        if embedding_start <= start:
+            return embedding_id
+    return None
+
+
 def load_material(
     file_id: str, drive: str, question: str, *,
     budget: int | None = None,
@@ -562,7 +587,7 @@ def load_material(
         ).fetchall()
         text_embeddings = session.execute(
             sql_text(
-                "SELECT id, chunk_index FROM embeddings "
+                "SELECT id, chunk_index, timestamp_start FROM embeddings "
                 "WHERE file_id = :fid AND embedding_type = 'text_content' "
                 "AND vector_table = 'vec_text'"
             ),
@@ -598,6 +623,7 @@ def load_material(
     by_chunk = {
         int(row[1]): row[0] for row in text_embeddings if row[1] is not None
     }
+    covering = _covering_order(text_embeddings)
 
     rows: list[_Row] = []
     # Every row with a span, in file order; the rows below are those of them a
@@ -638,7 +664,7 @@ def load_material(
             row = _Row(
                 text="" if filtered is None else filtered,
                 position={"seconds": start},
-                embedding_id=by_chunk.get(index),
+                embedding_id=_covering_id(covering, start),
                 order=order,
                 start=None if start is None else float(start),
                 end=frame_ends.get(index),

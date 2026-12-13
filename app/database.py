@@ -140,6 +140,7 @@ def init_search_db() -> None:
         _migrate_video_visual_scenes_if_needed(conn)
         _migrate_ocr_indexed_column(conn)
         _migrate_frame_page_ocr_columns(conn)
+        _migrate_frame_text_vector_rule_column(conn)
         _migrate_frame_scan_column(conn)
         _migrate_loft_columns(conn)
 
@@ -1209,6 +1210,23 @@ def _migrate_ocr_indexed_column(conn: object) -> None:
                 "ON indexed_files(ocr_indexed)"
             )
         )
+
+
+def _migrate_frame_text_vector_rule_column(conn: object) -> None:
+    """Add the rule a video's frame-text vectors were built under.
+
+    Idempotent: an existing column keeps its values.
+    """
+    cols = {
+        row[1]
+        for row in conn.execute(
+            text("PRAGMA table_info(indexed_files)")
+        ).fetchall()
+    }
+    if "frame_text_vector_rule" not in cols:
+        conn.execute(text(
+            "ALTER TABLE indexed_files ADD COLUMN frame_text_vector_rule INTEGER"
+        ))
 
 
 def _migrate_frame_scan_column(conn: object) -> None:

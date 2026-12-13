@@ -104,6 +104,11 @@ class IndexedFile(Base):
     # The selection rule the stored frame read was made under; NULL is a read
     # from before the rules were numbered.
     frame_ocr_rule: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # How the video's ``text_content`` vectors were built: 2 is one vector per
+    # window of the lines new on screen; NULL is per stored chunk, or none.
+    frame_text_vector_rule: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
     # True when the video's per-second change hashes and change frames are
     # stored, or the file is not a native video.
     frame_scan_indexed: Mapped[bool] = mapped_column(

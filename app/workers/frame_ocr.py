@@ -21,7 +21,6 @@ import select
 import subprocess
 import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -35,6 +34,7 @@ from app.database import (
     upsert_fts_text_content,
 )
 from app.extractors.base import ContentExtractor
+from app.frame_text_lines import FrameSegment, frame_segments, new_lines
 from app.models import IndexedFile, VideoFrameLines, VideoFrameText
 from app.video_frames import (
     Unreadable as _Unreadable,
@@ -65,6 +65,11 @@ BOX_PADDING = 4
 MATCH_IOU = 0.8
 #: The highest mean absolute difference a window may show as unchanged.
 UNCHANGED_MEAN = 2.0
+#: How long the first segments of one frame-text window may be apart, counted
+#: from the window's first segment's start.
+WINDOW_SECONDS = 60.0
+#: The longest text one frame-text window may hold, in characters.
+WINDOW_CHARS = 1000
 
 
 class _Unreachable(Exception):
@@ -580,7 +585,17 @@ def _keep_earlier_read(file_id: str) -> bool:
         return False
 
 
-def _read_stored_chunks(file_id: str) -> list[dict[str, Any]]:
+@dataclass(frozen=True)
+class _StoredChunk:
+    """One stored ``video_frame_texts`` row, held outside its session."""
+
+    chunk_index: int
+    start_time: float
+    end_time: float
+    text: str
+
+
+def _read_stored_chunks(file_id: str) -> list[_StoredChunk]:
     with get_search_db_read() as session:
         rows = (
             session.query(VideoFrameText)
@@ -589,23 +604,64 @@ def _read_stored_chunks(file_id: str) -> list[dict[str, Any]]:
             .all()
         )
         return [
-            {
-                "chunk_index": row.chunk_index,
-                "start_time": row.start_time,
-                "end_time": row.end_time,
-                "text": row.text,
-            }
+            _StoredChunk(
+                chunk_index=row.chunk_index,
+                start_time=row.start_time,
+                end_time=row.end_time,
+                text=row.text,
+            )
             for row in rows
         ]
+
+
+@dataclass
+class _Window:
+    """One frame-text vector's text and the span and chunk it starts at."""
+
+    text: str
+    start: float
+    end: float
+    chunk_index: int
+
+
+def _build_windows(segments: list[FrameSegment]) -> list[_Window]:
+    """A video's windows, in window order, from its stored segments."""
+    windows: list[_Window] = []
+    open_window: _Window | None = None
+    for segment in segments:
+        first_chunk = segment.chunks[0][0]
+        for line in new_lines(segment):
+            for offset in range(0, len(line), WINDOW_CHARS):
+                piece = line[offset:offset + WINDOW_CHARS]
+                if (
+                    open_window is not None
+                    and segment.start - open_window.start < WINDOW_SECONDS
+                    and len(open_window.text) + 1 + len(piece) <= WINDOW_CHARS
+                ):
+                    open_window.text = f"{open_window.text}\n{piece}"
+                    open_window.end = max(open_window.end, segment.end)
+                    continue
+                if open_window is not None:
+                    windows.append(open_window)
+                open_window = _Window(
+                    text=piece,
+                    start=segment.start,
+                    end=segment.end,
+                    chunk_index=first_chunk,
+                )
+    if open_window is not None:
+        windows.append(open_window)
+    return windows
 
 
 def _build_rows(file_id: str, *, require_loft_mime: bool = False) -> bool:
     """A6: build the text_content rows from the stored read."""
     chunks = _read_stored_chunks(file_id)
+    windows = _build_windows(frame_segments(chunks))
     vectors: list[Any] = []
-    if chunks:
+    if windows:
         try:
-            vectors = list(embed_passages([chunk["text"] for chunk in chunks]))
+            vectors = list(embed_passages([window.text for window in windows]))
         except Exception as exc:
             logger.error(
                 "Frame text embedding failed for %s: %s", file_id, exc,
@@ -622,34 +678,34 @@ def _build_rows(file_id: str, *, require_loft_mime: bool = False) -> bool:
                 _skip_no_longer_loft(file_id)
             _remove_embeddings(session, file_id, "text_content")
             delete_fts_text_content(session, file_id)
-            for chunk, vector in zip(chunks, vectors):
+            for ordinal, (window, vector) in enumerate(zip(windows, vectors)):
                 _store_embedding(
                     session=session,
                     embedding_id=(
-                        f"txt_{file_id}_{chunk['chunk_index']}_"
-                        f"{uuid.uuid4().hex[:8]}"
+                        f"txt_{file_id}_{window.chunk_index}_{ordinal:08x}"
                     ),
                     file_id=file_id,
                     embedding_type="text_content",
                     vector_table="vec_text",
                     vector=vector,
-                    content_preview=chunk["text"][:200],
+                    content_preview=window.text[:200],
                     page=None,
-                    chunk_index=chunk["chunk_index"],
-                    timestamp_start=chunk["start_time"],
-                    timestamp_end=chunk["end_time"],
+                    chunk_index=window.chunk_index,
+                    timestamp_start=window.start,
+                    timestamp_end=window.end,
                     partition=FRAME_TEXT,
                 )
             if chunks:
                 upsert_fts_text_content(session, file_id, [
                     {
-                        "chunk_index": chunk["chunk_index"],
+                        "chunk_index": chunk.chunk_index,
                         "page": None,
-                        "text": chunk["text"],
+                        "text": chunk.text,
                     }
                     for chunk in chunks
                 ])
             row.frame_ocr_indexed = True
+            row.frame_text_vector_rule = 2
             return True
     except _NoLongerALoft:
         raise
