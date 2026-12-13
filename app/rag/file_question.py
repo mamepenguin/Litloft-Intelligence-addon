@@ -11,6 +11,7 @@ rank order while they fit, and sent in file order with ``partial`` set.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import logging
 import math
 import os
@@ -466,29 +467,32 @@ def _without_markers(text: str) -> str:
         text = stripped
 
 
-def _covering_order(embeddings: Sequence[Any]) -> list[tuple[float, str]]:
-    """Each embedding's start and id, in covering preference order."""
-    rows = sorted(
-        (
-            (float(row[2]), math.inf if row[1] is None else int(row[1]), row[0])
-            for row in embeddings
-            if row[2] is not None
-        ),
-        key=lambda row: (-row[0], row[1], row[2]),
-    )
-    return [(start, embedding_id) for start, _chunk, embedding_id in rows]
+@dataclass(frozen=True)
+class _Covering:
+    starts: tuple[float, ...]
+    ids: tuple[str, ...]
 
 
-def _covering_id(
-    covering: Sequence[tuple[float, str]], start: float | None,
-) -> str | None:
+def _covering_order(embeddings: Sequence[Any]) -> _Covering:
+    """Each distinct start in ascending order, with the id preferred there."""
+    best: dict[float, tuple[float, str]] = {}
+    for row in embeddings:
+        if row[2] is None:
+            continue
+        start = float(row[2])
+        key = (math.inf if row[1] is None else int(row[1]), row[0])
+        if start not in best or key < best[start]:
+            best[start] = key
+    starts = tuple(sorted(best))
+    return _Covering(starts, tuple(best[start][1] for start in starts))
+
+
+def _covering_id(covering: _Covering, start: float | None) -> str | None:
     """The id of the embedding covering a row that starts at ``start``."""
     if start is None:
         return None
-    for embedding_start, embedding_id in covering:
-        if embedding_start <= start:
-            return embedding_id
-    return None
+    at = bisect.bisect_right(covering.starts, start)
+    return covering.ids[at - 1] if at else None
 
 
 def load_material(
