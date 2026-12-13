@@ -38,8 +38,10 @@ def test_spec_addon_210_i10_an_older_database_gains_the_column_null_on_every_row
     for file_id, flags in (("vidA", (1, 1, 3)), ("vidB", (1, 0, None)), ("docA", (0, 0, None))):
         search_index.sql(
             "INSERT INTO indexed_files(file_id, drive, filename, file_path, file_type, "
-            "mime_type, file_size, active, frame_ocr_read, frame_ocr_indexed, frame_ocr_rule) "
-            "VALUES (:f, 'family', :f, :p, 'video', 'video/mp4', 1, 1, :r, :i, :u)",
+            "mime_type, file_size, active, frame_ocr_read, frame_ocr_indexed, frame_ocr_rule, "
+            "title, description, tags_text, indexed_at, updated_at) "
+            "VALUES (:f, 'family', :f, :p, 'video', 'video/mp4', 1, 1, :r, :i, :u, "
+            "'', '', '', '2026-12-01 00:00:00', '2026-12-01 00:00:00')",
             f=file_id, p=f"/drives/family/{file_id}", r=flags[0], i=flags[1], u=flags[2],
         )
 
