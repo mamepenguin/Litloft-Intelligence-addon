@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
 from sqlalchemy import text
 
 import app.vec_partition as vec_partition
@@ -36,6 +37,15 @@ OTHER_TABLES = (
 )
 
 _Usage = collections.namedtuple("_Usage", "total used free")
+
+
+@pytest.fixture(autouse=True)
+def _drop_databases(tmp_path):
+    # pytest keeps tmp_path until the session ends, and these databases are
+    # large enough to fill a tmpfs /tmp under xdist.
+    yield
+    for leftover in tmp_path.glob("search.db*"):
+        leftover.unlink(missing_ok=True)
 
 
 def _compact_lines(caplog) -> list[str]:
