@@ -57,6 +57,13 @@ _INT8_DIM_RE = re.compile(r"int8\[(\d+)\]", re.IGNORECASE)
 #: Frame rows the startup move holds in Python at once.
 _MOVE_BATCH = 10_000
 
+#: Rows per chunk of the frame table's vec0 index. sqlite-vec's top-k work per
+#: chunk grows with ``min(k, chunk_size)``, and the scene KNN asks for
+#: ``k = 4096``: the default 1,024 makes each query sort far more per chunk.
+_FRAME_CHUNK = 128
+_FRAME_CHUNK_RE = re.compile(r"\bchunk_size\s*=\s*128\b", re.IGNORECASE)
+_FRAME_CHUNK_STAGING = "vec_clip_frame_rechunk"
+
 #: Free space the migration needs, as a multiple of the vector bytes it copies.
 #: Measured on 200,000 768-dim rows: the WAL peaked at 2.3x the vectors before
 #: commit, and the checkpoint then grew the file by 1.3x while the WAL still held
@@ -104,7 +111,8 @@ def frame_table_ddl(dim: int, *, if_not_exists: bool = False) -> str:
     return (
         f"CREATE VIRTUAL TABLE {guard}{FRAME_TABLE} USING vec0("
         "embedding_id TEXT PRIMARY KEY, drive TEXT PARTITION KEY, "
-        f"vector int8[{dim}] distance_metric=l2, +vector16 BLOB)"
+        f"vector int8[{dim}] distance_metric=l2, +vector16 BLOB, "
+        f"chunk_size={_FRAME_CHUNK})"
     )
 
 
@@ -864,6 +872,118 @@ def _rebuild_clip_without_frames(conn: sqlite3.Connection, dim: int) -> int:
     )
     conn.execute(f"DROP TABLE {staging}")
     return kept
+
+
+# ---------------------------------------------------------------------------
+# One-time rebuild of the frame table with 128-row chunks
+# ---------------------------------------------------------------------------
+
+
+def rebuild_clip_frame_chunks(engine: Engine, db_path: str) -> None:
+    """Recreate the frame table with ``chunk_size=128``, once.
+
+    Runs on a raw connection in autocommit mode with an explicit BEGIN for the
+    same reason the other rebuilds do: DDL must roll back with the copy. A
+    refusal or a failure is logged and returns, leaving the next start to retry.
+    """
+    if os.environ.get("INTELLIGENCE_SEARCH_DB_PATH", "").strip():
+        return
+    raw = engine.raw_connection()
+    try:
+        dbapi: sqlite3.Connection = raw.driver_connection
+        previous = dbapi.isolation_level
+        dbapi.isolation_level = None
+        previous_cache = dbapi.execute("PRAGMA cache_size").fetchone()[0]
+        try:
+            dbapi.execute(f"PRAGMA cache_size = {_SPLIT_CACHE_KIB}")
+            _chunk_clip_frames(dbapi, db_path)
+        except Exception:
+            logger.exception("clip frame chunk rebuild failed; retrying at next start")
+        finally:
+            dbapi.execute(f"PRAGMA cache_size = {int(previous_cache)}")
+            _checkpoint(dbapi)
+            dbapi.isolation_level = previous
+    finally:
+        raw.close()
+
+
+def _chunk_clip_frames(conn: sqlite3.Connection, db_path: str) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (FRAME_TABLE,),
+    ).fetchone()
+    sql = (row[0] if row else "") or ""
+    if not sql or _FRAME_CHUNK_RE.search(sql):
+        return
+    match = _INT8_DIM_RE.search(sql)
+    if match is None:
+        raise RuntimeError(
+            f"clip frame chunk rebuild: no int8[N] column in {FRAME_TABLE}"
+        )
+    dim = int(match.group(1))
+
+    total = conn.execute(f"SELECT COUNT(*) FROM {FRAME_TABLE}").fetchone()[0]
+    if total == 0:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(f"DROP TABLE {FRAME_TABLE}")
+            conn.execute(frame_table_ddl(dim))
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        return
+
+    estimated = total * 3 * dim
+    required = _FREE_SPACE_FACTOR * estimated
+    free = shutil.disk_usage(Path(db_path).parent).free
+    if free < required:
+        logger.error(
+            "clip frame chunk rebuild: not enough free disk: free=%d required=%d",
+            free, required,
+        )
+        return
+
+    logger.info(
+        "clip frame chunk rebuild: start rows=%d estimated_bytes=%d", total, estimated,
+    )
+    started = time.monotonic()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _copy_frames_into_chunked(conn, dim)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+    logger.info(
+        "clip frame chunk rebuild: done rows=%d elapsed=%.1fs",
+        total, time.monotonic() - started,
+    )
+
+
+def _copy_frames_into_chunked(conn: sqlite3.Connection, dim: int) -> None:
+    # ALTER TABLE RENAME on a vec0 table leaves its shadow tables under the old
+    # name, so the new table cannot be created beside it: copy through a plain
+    # table instead.
+    conn.execute(
+        f"CREATE TABLE {_FRAME_CHUNK_STAGING} (embedding_id TEXT PRIMARY KEY, "
+        "drive TEXT, vector BLOB NOT NULL, vector16 BLOB)"
+    )
+    conn.execute(
+        f"INSERT INTO {_FRAME_CHUNK_STAGING} "
+        f"SELECT embedding_id, drive, vector, vector16 FROM {FRAME_TABLE}"
+    )
+    conn.execute(f"DROP TABLE {FRAME_TABLE}")
+    conn.execute(frame_table_ddl(dim))
+    conn.execute(
+        f"INSERT INTO {FRAME_TABLE}(embedding_id, drive, vector, vector16) "
+        f"SELECT embedding_id, drive, vec_int8(vector), vector16 "
+        f"FROM {_FRAME_CHUNK_STAGING}"
+    )
+    conn.execute(f"DROP TABLE {_FRAME_CHUNK_STAGING}")
 
 
 # ---------------------------------------------------------------------------
