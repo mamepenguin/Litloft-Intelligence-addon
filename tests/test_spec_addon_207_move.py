@@ -142,7 +142,7 @@ def _seed_bulk(index, n: int, *, thumbs: int = 0, orphans: int = 0) -> dict[str,
     f = Frames(index)
     expected = {}
     for i in range(n):
-        drive = HOME if i % 3 else OTHER
+        drive = HOME if (i // 10) % 3 else OTHER
         v = random_vector(f.dim, 50_000 + i)
         emb = f.frame(f"v{i // 10}", float(i), None, drive=drive, vector=v)
         expected[emb] = expected_frame_row(drive, v)
