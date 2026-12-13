@@ -27,11 +27,18 @@ from tests.clip_drive_db import (
     NO_TYPE,
     OTHER,
     Frames,
+    file_drives,
     has_spec_column_order,
     hand_key,
     is_keyed,
     rows,
     unkey,
+)
+from tests.clip_frame_db import (
+    FRAME_TABLE,
+    expected_frame_row,
+    frame_rows,
+    q8,
 )
 from tests.frame_text_split_db import (
     VIDEO,
@@ -42,6 +49,7 @@ from tests.frame_text_split_db import (
 )
 from tests.vec_partition_db import (  # noqa: F401
     random_vector,
+    run_partition_migration,
     search_index,
     start,
 )
@@ -108,6 +116,24 @@ def _seed_bulk(index, n: int) -> dict[str, tuple]:
 def _plain_rows(index) -> dict[str, tuple]:
     """embedding_id -> (type, vector bytes) of an unkeyed vec_clip."""
     return index.keyed("vec_clip")
+
+
+def _moved(index, expected: dict[str, tuple]) -> tuple[dict, dict]:
+    """``expected`` split into the rows ``vec_clip`` and the frame table hold after
+    a start moves its ``clip`` frames."""
+    drives = file_drives(index)
+    clip_rows = {i: v for i, v in expected.items() if v[0] != "clip"}
+    frames = {
+        i: expected_frame_row(drives.get(i), np.frombuffer(v[2], dtype=np.float32))
+        for i, v in expected.items() if v[0] == "clip"
+    }
+    return clip_rows, frames
+
+
+def _assert_moved(index, expected: dict[str, tuple]) -> None:
+    clip_rows, frames = _moved(index, expected)
+    assert rows(index) == clip_rows
+    assert frame_rows(index) == frames
 
 
 def _snapshot(index) -> dict[str, list]:
@@ -200,7 +226,8 @@ def test_spec_addon_204_item_11_the_partition_migration_creates_vec_clip_keyed_w
     start()
 
     assert search_index.is_partitioned("vec_clip")
-    assert rows(search_index) == expected
+    assert rows(search_index) == {k: v for k, v in expected.items() if v[0] != "clip"}
+    assert frame_rows(search_index) == _moved(search_index, expected)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +244,7 @@ def test_spec_addon_204_i4_the_rebuild_keys_every_row_by_its_type_and_file_drive
     start()
 
     assert is_keyed(search_index), search_index.create_sql("vec_clip")
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
     assert expected["e00009"][1] is None
     assert search_index.keyed("vec_text") == text_before
 
@@ -232,20 +259,33 @@ def test_spec_addon_204_i4_after_the_rebuild_a_drive_and_type_scan_finds_exactly
     assert is_keyed(search_index), search_index.create_sql("vec_clip")
     probe = random_vector(search_index.dim("vec_clip"), 3).tobytes()
     for drive in (HOME, OTHER):
-        for etype in ("clip", "clip_thumbnail"):
-            with search_index.engine.connect() as conn:
-                found = [
-                    r[0] for r in conn.execute(
-                        text(
-                            "SELECT embedding_id FROM vec_clip WHERE vector MATCH :v "
-                            "AND k = 50 AND embedding_type = :t AND drive = :d"
-                        ),
-                        {"v": probe, "t": etype, "d": drive},
-                    )
-                ]
-            assert sorted(found) == sorted(
-                i for i, (t, d, _) in expected.items() if t == etype and d == drive
-            ), (drive, etype)
+        with search_index.engine.connect() as conn:
+            thumbs = [
+                r[0] for r in conn.execute(
+                    text(
+                        "SELECT embedding_id FROM vec_clip WHERE vector MATCH :v "
+                        "AND k = 50 AND embedding_type = :t AND drive = :d"
+                    ),
+                    {"v": probe, "t": "clip_thumbnail", "d": drive},
+                )
+            ]
+        assert sorted(thumbs) == sorted(
+            i for i, (t, d, _) in expected.items() if t == "clip_thumbnail" and d == drive
+        ), (drive, "clip_thumbnail")
+        with search_index.engine.connect() as conn:
+            frames = [
+                r[0] for r in conn.execute(
+                    text(
+                        f"SELECT embedding_id FROM {FRAME_TABLE} WHERE vector MATCH "
+                        "vec_int8(:v) AND k = 50 AND drive = :d"
+                    ),
+                    {"v": q8(random_vector(search_index.dim("vec_clip"), 3)).tobytes(),
+                     "d": drive},
+                )
+            ]
+        assert sorted(frames) == sorted(
+            i for i, (t, d, _) in expected.items() if t == "clip" and d == drive
+        ), (drive, "clip")
 
 
 def test_spec_addon_204_i8_the_rebuild_writes_no_other_table_and_leaves_no_wal(search_index):
@@ -254,7 +294,7 @@ def test_spec_addon_204_i8_the_rebuild_writes_no_other_table_and_leaves_no_wal(s
     names_before = search_index.table_names()
     search_index.engine.dispose()
 
-    start()
+    vec_partition.rebuild_clip_drive_partition(search_index.engine, str(search_index.path))
 
     assert is_keyed(search_index)
     assert _snapshot(search_index) == before
@@ -288,15 +328,21 @@ def test_spec_addon_204_item_8_the_rebuild_logs_a_start_and_an_end_line_with_its
     caplog.set_level(logging.INFO)
     start()
 
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
     infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     start_lines = [
-        m for m in infos
-        if any(_int_in(m, n) and _int_in(m, n * dim * 4) for n in (37, 42))
+        m for m in infos if m.startswith("clip drive rebuild: start")
     ]
-    end_lines = [m for m in infos if _int_in(m, 37) and _int_in(m, 5) and m not in start_lines]
+    end_lines = [
+        m for m in infos if m.startswith("clip drive rebuild: done")
+    ]
     assert len(start_lines) == 1, infos
     assert len(end_lines) == 1, infos
+    assert any(
+        _int_in(start_lines[0], n) and _int_in(start_lines[0], n * dim * 4)
+        for n in (37, 42)
+    )
+    assert _int_in(end_lines[0], 37) and _int_in(end_lines[0], 5)
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
@@ -314,7 +360,7 @@ def test_spec_addon_204_item_8_one_start_runs_the_frame_text_split_and_the_drive
 
     assert marker(search_index) == "1"
     assert search_index.keyed("vec_text")["txt_vid_0"][0] == "frame_text"
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +394,7 @@ def test_spec_addon_204_i7_one_byte_short_of_the_free_disk_rule_skips_and_the_ne
     start()
 
     assert is_keyed(search_index)
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
 
 
 def test_spec_addon_204_i7_an_error_mid_rebuild_rolls_back_logs_and_the_next_start_rebuilds(
@@ -377,7 +423,7 @@ def test_spec_addon_204_i7_an_error_mid_rebuild_rolls_back_logs_and_the_next_sta
     start()
 
     assert is_keyed(search_index)
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
 
 
 def test_spec_addon_204_i7_an_error_before_the_rebuild_begins_lets_the_start_finish(
@@ -403,7 +449,7 @@ def test_spec_addon_204_i7_an_error_before_the_rebuild_begins_lets_the_start_fin
     monkeypatch.setattr(vec_partition.shutil, "disk_usage", real_disk_usage)
     start()
 
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
 
 
 def test_spec_addon_204_i7_a_process_killed_after_the_drop_leaves_vec_clip_as_it_was(
@@ -461,7 +507,7 @@ def test_spec_addon_204_i7_a_process_killed_after_the_drop_leaves_vec_clip_as_it
 
     start()
 
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
 
 
 def test_spec_addon_204_i7_the_eval_snapshot_is_never_rebuilt(search_index, monkeypatch):
@@ -477,7 +523,7 @@ def test_spec_addon_204_i7_the_eval_snapshot_is_never_rebuilt(search_index, monk
     monkeypatch.delenv("INTELLIGENCE_SEARCH_DB_PATH")
     start()
 
-    assert rows(search_index) == expected
+    _assert_moved(search_index, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -493,12 +539,15 @@ def test_spec_addon_204_i8_a_start_in_the_keyed_state_copies_no_row_and_logs_no_
     assert is_keyed(search_index), search_index.create_sql("vec_clip")
     f = Frames(search_index)
     for i in range(37):
-        f.frame(f"v{i // 10}", float(i), None, vector=random_vector(f.dim, i))
+        f.frame(f"v{i // 10}", float(i), None, etype="clip_thumbnail",
+                vector=random_vector(f.dim, i))
     f.commit()
     dim = search_index.dim("vec_clip")
     search_index.add_file("late", drive=HOME)
-    search_index.add_embedding("late_0", "late", "clip", "vec_clip")
-    search_index.put_vector("vec_clip", "late_0", random_vector(dim, 77), partition="clip")
+    search_index.add_embedding("late_0", "late", "clip_thumbnail", "vec_clip")
+    search_index.put_vector(
+        "vec_clip", "late_0", random_vector(dim, 77), partition="clip_thumbnail",
+    )
     before = rows(search_index)
     count = len(before)
     assert before["late_0"][1] is None
@@ -528,7 +577,7 @@ def test_spec_addon_204_revised_022_i2_a_partition_migration_of_vec_text_alone_l
     before = rows(search_index)
     search_index.downgrade("vec_text")
 
-    start()
+    run_partition_migration()
 
     assert search_index.is_partitioned("vec_text")
     assert rows(search_index) == before
@@ -542,9 +591,12 @@ def test_spec_addon_204_i4_the_rebuild_keeps_vectors_of_more_than_one_sqlite_vec
 
     start()
 
-    got = rows(search_index)
-    assert got == expected
-    assert {d for _, d, _ in got.values()} == {HOME, OTHER}
-    assert np.frombuffer(got["e00001"][2], dtype=np.float32).shape == (
+    clip_rows, frames = _moved(search_index, expected)
+    assert rows(search_index) == clip_rows
+    assert frame_rows(search_index) == frames
+    assert {d for _, d, _ in clip_rows.values()} | {
+        d for d, _, _ in frames.values()
+    } == {HOME, OTHER}
+    assert np.frombuffer(frames["e00001"][1], dtype=np.int8).shape == (
         search_index.dim("vec_clip"),
     )

@@ -44,7 +44,15 @@ from app.models import (
 )
 from app.processing_events import emit_processing_updated
 from app.sidecar_match import match_siblings
-from app.vec_partition import is_clip_drive_keyed, repair_unkeyed_rows, rekey_vector
+from app.vec_partition import (
+    FRAME_TABLE,
+    frames_moved,
+    is_clip_drive_keyed,
+    repair_frame_drives,
+    repair_unkeyed_rows,
+    rekey_frame,
+    rekey_vector,
+)
 from app.workers.blip import check_idle_unload as check_blip_idle_unload
 from app.workers.clip_concepts import check_idle_unload as check_clip_concepts_idle_unload
 from app.workers.clip import (
@@ -1881,21 +1889,32 @@ class IndexManager:
                         indexed.tags_text,
                     )
 
-                    if indexed.drive != previous_drive and is_clip_drive_keyed(session):
+                    if indexed.drive != previous_drive:
                         session.flush()
-                        # Not a join with vec_clip: vec0 answers that by scanning
-                        # every row of the table, while an id is a point read.
-                        frame_rows = session.execute(
-                            sql_text(
-                                "SELECT id, embedding_type FROM embeddings "
-                                "WHERE file_id = :f AND vector_table = 'vec_clip'"
-                            ),
-                            {"f": file_id},
-                        ).fetchall()
-                        for embedding_id, embedding_type in frame_rows:
-                            rekey_vector(
-                                session, "vec_clip", embedding_id, embedding_type,
-                            )
+                        if is_clip_drive_keyed(session):
+                            # Not a join with vec_clip: vec0 answers that by scanning
+                            # every row of the table, while an id is a point read.
+                            frame_rows = session.execute(
+                                sql_text(
+                                    "SELECT id, embedding_type FROM embeddings "
+                                    "WHERE file_id = :f AND vector_table = 'vec_clip'"
+                                ),
+                                {"f": file_id},
+                            ).fetchall()
+                            for embedding_id, embedding_type in frame_rows:
+                                rekey_vector(
+                                    session, "vec_clip", embedding_id, embedding_type,
+                                )
+                        if frames_moved(session):
+                            stored_frames = session.execute(
+                                sql_text(
+                                    "SELECT id FROM embeddings "
+                                    "WHERE file_id = :f AND vector_table = :t"
+                                ),
+                                {"f": file_id, "t": FRAME_TABLE},
+                            ).fetchall()
+                            for (embedding_id,) in stored_frames:
+                                rekey_frame(session, embedding_id, indexed.drive)
 
         await asyncio.to_thread(_apply_moves)
 
@@ -2818,7 +2837,7 @@ def cleanup_orphaned_embeddings() -> int:
 
     with get_search_db() as session:
         # Find embedding records with no matching vector
-        for vec_table_name in ("vec_text", "vec_clip", "vec_clip_change"):
+        for vec_table_name in ("vec_text", "vec_clip", "vec_clip_change", FRAME_TABLE):
             table = validate_vector_table(vec_table_name)
             orphaned = session.execute(
                 sql_text(
@@ -2837,7 +2856,7 @@ def cleanup_orphaned_embeddings() -> int:
                 cleaned += 1
 
         # Find orphaned vectors with no embedding record
-        for vec_table_name in ("vec_text", "vec_clip", "vec_clip_change"):
+        for vec_table_name in ("vec_text", "vec_clip", "vec_clip_change", FRAME_TABLE):
             table = validate_vector_table(vec_table_name)
             orphaned_vecs = session.execute(
                 sql_text(
@@ -2871,7 +2890,9 @@ def cleanup_orphaned_embeddings() -> int:
 
 def repair_unkeyed_vec_rows() -> dict[str, int]:
     """Re-key vec rows stored without a partition value. Called once at startup."""
-    return repair_unkeyed_rows(get_search_engine())
+    repaired = repair_unkeyed_rows(get_search_engine())
+    repaired["rekeyed"] += repair_frame_drives(get_search_engine())
+    return repaired
 
 
 def _get_litloft_files_by_ids(file_ids: list[str]) -> dict[str, dict]:
@@ -3145,7 +3166,7 @@ def _purge_file(file_id: str) -> None:
                 # short "text"/"clip" form used by vision_description
                 # embeddings in some test fixtures). validate_vector_table
                 # would otherwise raise and abort the whole purge.
-                if table_raw in ("vec_text", "vec_clip", "vec_clip_change"):
+                if table_raw in ("vec_text", "vec_clip", "vec_clip_change", FRAME_TABLE):
                     table = validate_vector_table(table_raw)
                     session.execute(
                         sql_text(

@@ -22,12 +22,17 @@ from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 from app.config import settings
 from app.vec_partition import (
+    FRAME_TABLE,
+    frame_table_ddl,
+    insert_vector_sql,
     is_partitioned as _vec_is_partitioned,
     migrate_if_needed as _vec_partition_migrate,
+    move_clip_frames as _vec_clip_frame_move,
     rebuild_clip_drive_partition as _vec_clip_drive_rebuild,
     rebuild_frame_text_split as _vec_frame_text_split,
     rekey_vector as _rekey_vector,
     vec_table_ddl,
+    widen_float16,
 )
 
 Base = declarative_base()
@@ -164,6 +169,7 @@ def init_search_db() -> None:
     _migrate_vec_partition_if_needed()
     _vec_frame_text_split(_search_engine, _resolve_search_db_path())
     _vec_clip_drive_rebuild(_search_engine, _resolve_search_db_path())
+    _vec_clip_frame_move(_search_engine, _resolve_search_db_path())
 
     # Migrate transcript_chunks for AI refine columns (idempotent).
     with _search_engine.begin() as conn:
@@ -442,47 +448,47 @@ def _get_clip_embedding_dim() -> int:
 
 
 def _migrate_vec_clip_if_needed(conn: object) -> None:
-    """Drop and recreate vec_clip if its dimension doesn't match config.
+    """Drop and recreate vec_clip and the frame table if either dimension differs.
 
     sqlite-vec virtual tables cannot be ALTERed, so a dimension change
     requires DROP + CREATE. All existing CLIP embeddings are removed and
     clip_indexed flags are reset so the indexer re-processes all files.
     """
     import logging
+    import re
+
     logger = logging.getLogger(__name__)
 
     expected_dim = _get_clip_embedding_dim()
 
-    # Check if vec_clip exists
-    row = conn.execute(
-        text("SELECT name FROM sqlite_master WHERE type='table' AND name='vec_clip'")
-    ).fetchone()
-    if row is None:
-        return  # Table doesn't exist yet; _create_vec_tables will handle it
-
-    # Probe current dimension by reading the table's SQL definition
-    # sqlite-vec tables store their schema in sqlite_master.sql
+    # Probe current dimensions by reading the tables' SQL definitions.
+    # sqlite-vec tables store their schema in sqlite_master.sql. The frame
+    # table declares int8[N], which the float[N] probe does not match.
     schema_row = conn.execute(
         text("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_clip'")
     ).fetchone()
-
     if schema_row is None:
-        return
-
-    # Parse "vector float[N]" from the CREATE statement
-    import re
+        return  # Table doesn't exist yet; _create_vec_tables will handle it
     match = re.search(r"float\[(\d+)\]", schema_row[0] or "")
     if match is None:
         return
-
     current_dim = int(match.group(1))
-    if current_dim == expected_dim:
+
+    frame_row = conn.execute(
+        text("SELECT sql FROM sqlite_master WHERE type='table' AND name=:n"),
+        {"n": FRAME_TABLE},
+    ).fetchone()
+    frame_match = re.search(r"int8\[(\d+)\]", (frame_row[0] if frame_row else "") or "")
+    frame_dim = int(frame_match.group(1)) if frame_match else None
+
+    if current_dim == expected_dim and frame_dim in (None, expected_dim):
         return
 
     logger.warning(
-        "CLIP dimension changed (%d → %d). Dropping vec_clip and "
+        "CLIP dimension changed (%s → %d). Dropping vec_clip and "
         "resetting clip_indexed flags for re-indexing.",
-        current_dim, expected_dim,
+        current_dim if current_dim != expected_dim else f"frame {frame_dim}",
+        expected_dim,
     )
 
     # Remove all CLIP embedding records from the ORM table
@@ -490,6 +496,7 @@ def _migrate_vec_clip_if_needed(conn: object) -> None:
 
     # Drop the old virtual table
     conn.execute(text("DROP TABLE vec_clip"))
+    conn.execute(text(f"DROP TABLE IF EXISTS {FRAME_TABLE}"))
 
     # Reset clip_indexed so the indexer re-processes all files
     conn.execute(text("UPDATE indexed_files SET clip_indexed = 0"))
@@ -896,13 +903,16 @@ def _migrate_image_clip_to_clip_thumbnail() -> None:
             if rekey:
                 rewritten = conn.execute(
                     text(
-                        "SELECT id FROM embeddings "
+                        "SELECT id, vector_table FROM embeddings "
                         "WHERE embedding_type = 'clip' AND file_id IN :ids"
                     ).bindparams(bindparam("ids", expanding=True)),
                     {"ids": batch},
                 ).fetchall()
-                for (embedding_id,) in rewritten:
-                    _rekey_vector(conn, "vec_clip", embedding_id, "clip_thumbnail")
+                for embedding_id, home in rewritten:
+                    if home == FRAME_TABLE:
+                        _move_frame_row_to_clip(conn, embedding_id, "clip_thumbnail")
+                    else:
+                        _rekey_vector(conn, "vec_clip", embedding_id, "clip_thumbnail")
             conn.execute(
                 text(
                     "UPDATE embeddings SET embedding_type = 'clip_thumbnail' "
@@ -929,6 +939,29 @@ def _migrate_image_clip_to_clip_thumbnail() -> None:
         migrated,
     )
 
+
+def _move_frame_row_to_clip(
+    conn: object, embedding_id: str, embedding_type: str,
+) -> None:
+    """Move a clip row homed in the frame table to ``vec_clip`` as float32."""
+    row = conn.execute(
+        text(f"SELECT vector16 FROM {FRAME_TABLE} WHERE embedding_id = :id"),
+        {"id": embedding_id},
+    ).fetchone()
+    if row is None or not row[0]:
+        return
+    conn.execute(
+        text(f"DELETE FROM {FRAME_TABLE} WHERE embedding_id = :id"),
+        {"id": embedding_id},
+    )
+    conn.execute(
+        text(insert_vector_sql("vec_clip", drive_key=True)),
+        {"id": embedding_id, "type": embedding_type, "vec": widen_float16(row[0])},
+    )
+    conn.execute(
+        text("UPDATE embeddings SET vector_table = 'vec_clip' WHERE id = :id"),
+        {"id": embedding_id},
+    )
 
 
 def _migrate_vec_partition_if_needed() -> None:
@@ -1703,6 +1736,9 @@ def _create_vec_tables(conn: object) -> None:
         vec_table_ddl(
             "vec_clip_change", _get_clip_embedding_dim(), if_not_exists=True,
         )
+    ))
+    conn.execute(text(
+        frame_table_ddl(_get_clip_embedding_dim(), if_not_exists=True)
     ))
 
     # Generic index-level metadata key/value store. Created alongside
@@ -2558,7 +2594,9 @@ def get_search_engine() -> Engine:
     return _search_engine
 
 
-ALLOWED_VECTOR_TABLES = frozenset({"vec_text", "vec_clip", "vec_clip_change"})
+ALLOWED_VECTOR_TABLES = frozenset({
+    "vec_text", "vec_clip", "vec_clip_change", "vec_clip_frame",
+})
 ALLOWED_FTS_TABLES = frozenset({
     "fts_files",
     "fts_transcripts",

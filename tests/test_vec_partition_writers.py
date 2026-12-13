@@ -23,6 +23,11 @@ from app.workers import metadata as metadata_worker
 from app.workers import whisper as whisper_worker
 from app.workers.transcription import ProviderCapabilities
 from app.workers.transcription.base import TranscriptionSegment, WordToken
+from tests.clip_frame_db import (
+    expected_frame_row,
+    frame_rows,
+    set_unmoved,
+)
 from tests.vec_partition_db import (  # noqa: F401
     VEC_TABLES,
     random_vector,
@@ -249,6 +254,7 @@ def test_spec_addon_022_an_image_embedding_is_keyed_clip_thumbnail(clip_ready, t
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 def test_spec_addon_022_a_scene_frame_embedding_is_keyed_clip(clip_ready, tmp_path):
+    set_unmoved(clip_ready)
     video = tmp_path / "cut.mp4"
     subprocess.run(
         [
@@ -293,8 +299,9 @@ def test_spec_addon_022_both_migrations_in_one_start_key_the_rewritten_type(sear
     assert search_index.embeddings("img1") == [("e_img1", "clip_thumbnail", "vec_clip")]
     assert search_index.keyed("vec_clip") == {
         "e_img1": ("clip_thumbnail", img_vec.tobytes()),
-        "e_vid1": ("clip", vid_vec.tobytes()),
     }
+    assert frame_rows(search_index)["e_vid1"] == expected_frame_row("home", vid_vec)
+    assert search_index.embeddings("vid1") == [("e_vid1", "clip", "vec_clip_frame")]
 
 
 def test_spec_addon_022_a_rewrite_on_a_partitioned_table_rekeys_each_row(

@@ -25,7 +25,15 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from app.vec_partition import insert_vector_sql, is_clip_drive_keyed
+from app.vec_partition import (
+    FRAME_TABLE,
+    float16_bytes,
+    frames_moved,
+    insert_frame_sql,
+    insert_vector_sql,
+    is_clip_drive_keyed,
+    quantize_int8,
+)
 from app.config import settings, validate_file_path
 from app.database import get_search_db, get_search_db_read
 from app.frame_cache import frame_cache_dir, round_ms, tile_cache_dir
@@ -1596,13 +1604,28 @@ def _store_clip_embedding(
         id=embedding_id,
         file_id=file_id,
         embedding_type=embedding_type,
-        vector_table="vec_clip",
+        vector_table=(
+            FRAME_TABLE
+            if embedding_type == "clip" and frames_moved(session)
+            else "vec_clip"
+        ),
         content_preview=content_preview[:500],
         timestamp_start=timestamp_start,
         timestamp_end=timestamp_end,
     )
     session.add(embedding_record)
     session.flush()
+
+    if embedding_record.vector_table == FRAME_TABLE:
+        session.execute(
+            sql_text(insert_frame_sql()),
+            {
+                "id": embedding_id,
+                "q": quantize_int8(vector),
+                "h": float16_bytes(vector),
+            },
+        )
+        return
 
     vec_bytes = vector.tobytes()
     session.execute(
@@ -1639,8 +1662,11 @@ def _remove_clip_embeddings(
         return
 
     for emb in existing:
+        home = emb.vector_table or "vec_clip"
+        if home not in ("vec_clip", FRAME_TABLE):
+            home = "vec_clip"
         session.execute(
-            sql_text("DELETE FROM vec_clip WHERE embedding_id = :id"),
+            sql_text(f"DELETE FROM {home} WHERE embedding_id = :id"),
             {"id": emb.id},
         )
 
