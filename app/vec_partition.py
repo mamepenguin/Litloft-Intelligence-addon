@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -56,6 +57,8 @@ CLIP_FRAMES_MOVED_KEY = "clip_frames_moved"
 _INT8_DIM_RE = re.compile(r"int8\[(\d+)\]", re.IGNORECASE)
 #: Frame rows the startup move holds in Python at once.
 _MOVE_BATCH = 10_000
+#: The k every shared frame KNN runs at, sqlite-vec's maximum.
+_SHARED_KNN_K = 4096
 
 #: Free space the migration needs, as a multiple of the vector bytes it copies.
 #: Measured on 200,000 768-dim rows: the WAL peaked at 2.3x the vectors before
@@ -204,6 +207,57 @@ def frame_knn(
     Ties are ordered by embedding id. Without ``drive`` the rows may come from
     every drive, NULL-drive rows included.
     """
+    if drive is None or k > _SHARED_KNN_K:
+        rows = _frame_knn_rows(conn, query_vector, k, drive)
+        return _score_frames(rows, query_vector, k)
+    key = (
+        str(conn.engine.url),
+        drive,
+        np.asarray(query_vector, dtype=np.float32).tobytes(),
+    )
+    with _frame_runs_lock:
+        run = _frame_runs.get(key)
+        runner = run is None
+        if runner:
+            run = _FrameRun()
+            _frame_runs[key] = run
+    if not runner:
+        run.done.wait()
+        if run.failed:
+            # A waiter's rerun is not registered: a persistent error would make
+            # it the runner for every other waiter.
+            rows = _frame_knn_rows(conn, query_vector, k, drive)
+            return _score_frames(rows, query_vector, k)
+        return _score_frames(run.rows, query_vector, k)
+    try:
+        run.rows = _frame_knn_rows(conn, query_vector, _SHARED_KNN_K, drive)
+        return _score_frames(run.rows, query_vector, k)
+    except BaseException:
+        run.failed = True
+        raise
+    finally:
+        with _frame_runs_lock:
+            _frame_runs.pop(key, None)
+        run.done.set()
+
+
+class _FrameRun:
+    """One frame KNN a concurrent call for the same key can wait on."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.rows: list[tuple[str, bytes | None]] | None = None
+        self.failed = False
+
+
+_frame_runs: dict[tuple[str, str, bytes], _FrameRun] = {}
+_frame_runs_lock = threading.Lock()
+
+
+def _frame_knn_rows(
+    conn, query_vector, k: int, drive: str | None,
+) -> list[tuple[str, bytes | None]]:
+    """The frame KNN's rows in vec0's int8-distance order, ``vector16`` may be NULL."""
     sql = (
         f"SELECT embedding_id, vector16 FROM {FRAME_TABLE} "
         "WHERE vector MATCH vec_int8(:vec) AND k = :k"
@@ -212,10 +266,17 @@ def frame_knn(
     if drive is not None:
         sql += " AND drive = :drive"
         params["drive"] = drive
-    rows = conn.execute(text(sql), params).fetchall()
+    return [
+        (embedding_id, blob)
+        for embedding_id, blob in conn.execute(text(sql), params).fetchall()
+    ]
+
+
+def _score_frames(rows, query_vector, k: int) -> list[tuple[str, float]]:
+    """The nearest ``k`` of ``rows`` with their frame scores, best first."""
     scored = [
         (embedding_id, frame_score(query_vector, blob))
-        for embedding_id, blob in rows
+        for embedding_id, blob in rows[:k]
         if blob
     ]
     scored.sort(key=lambda item: (-item[1], item[0]))

@@ -422,7 +422,7 @@ def embed_image(image: Image.Image) -> np.ndarray:
 
 
 @lru_cache(maxsize=512)
-def embed_text_clip(text: str) -> np.ndarray:
+def _embed_text_clip_cached(text: str) -> np.ndarray:
     """Generate CLIP text embedding for a search query.
 
     Results are cached (LRU, 512 entries) — the returned array is
@@ -452,6 +452,46 @@ def embed_text_clip(text: str) -> np.ndarray:
     arr = features.squeeze().cpu().numpy().astype(np.float32)
     arr.flags.writeable = False
     return arr
+
+
+class _TextRun:
+    """One text embedding a concurrent call for the same text can wait on."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.vector: np.ndarray | None = None
+        self.failed = False
+
+
+_text_runs: dict[str, _TextRun] = {}
+_text_runs_lock = threading.Lock()
+
+
+def embed_text_clip(text: str) -> np.ndarray:
+    """Generate CLIP text embedding for a search query, shared per text."""
+    with _text_runs_lock:
+        run = _text_runs.get(text)
+        runner = run is None
+        if runner:
+            run = _TextRun()
+            _text_runs[text] = run
+    if not runner:
+        run.done.wait()
+        if run.failed:
+            # A waiter's retry is not registered: a persistent error would make
+            # it the runner for every other waiter.
+            return _embed_text_clip_cached(text)
+        return run.vector
+    try:
+        run.vector = _embed_text_clip_cached(text)
+        return run.vector
+    except BaseException:
+        run.failed = True
+        raise
+    finally:
+        with _text_runs_lock:
+            _text_runs.pop(text, None)
+        run.done.set()
 
 
 def _extract_frame_paths(
