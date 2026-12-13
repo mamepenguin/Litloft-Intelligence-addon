@@ -16,6 +16,7 @@ from sqlalchemy import text
 import app.database as database
 from app.config import FeaturesConfig, LLMConfig
 from app.models import Embedding, IndexedFile, VideoVisualRun, VideoVisualScene
+from tests.clip_frame_db import frame_rows
 from tests.ocr_fixtures import (
     SearchDB,
     build_search_db,
@@ -142,7 +143,8 @@ class TestStates:
         assert search_index.dim("vec_clip_change") == dim
         assert search_index.vectors("vec_clip_change") == {}
         assert [e for e in search_index.embeddings("video") if e[1] == "clip_change"] == []
-        assert set(search_index.vectors("vec_clip")) == {"clip_video_1"}
+        assert set(search_index.vectors("vec_clip")) == set()
+        assert "clip_video_1" in frame_rows(search_index)
         assert (_flag("video"), _flag("picture")) == (1, 1)
         with database._search_engine.connect() as conn:
             assert conn.execute(text("SELECT file_id FROM video_frame_scans")).scalars().all() \

@@ -245,7 +245,8 @@ class Embedding(Base):
     # Human-readable content snippet for search result display
     content_preview: Mapped[str] = mapped_column(Text, nullable=False, default="")
 
-    # "text" or "clip" — determines which vec table to query
+    # The vec0 table that holds this row's vector: "vec_text", "vec_clip",
+    # "vec_clip_change" or "vec_clip_frame".
     vector_table: Mapped[str] = mapped_column(String(20), nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(

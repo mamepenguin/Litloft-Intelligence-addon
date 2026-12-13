@@ -13,14 +13,21 @@ import math
 import shutil
 from pathlib import Path
 
+import numpy as np
 from sqlalchemy import text
 
 from app.database import get_search_db, get_search_db_read, get_search_engine
 from app.models import Embedding
 from app.vec_partition import (
+    FRAME_TABLE,
     _FREE_SPACE_FACTOR,
+    float16_bytes,
+    frames_moved,
+    insert_frame_sql,
     insert_vector_sql,
     is_clip_drive_keyed,
+    quantize_int8,
+    read_frame_vectors,
     read_vectors,
 )
 
@@ -42,22 +49,40 @@ def _vector_rows(session, table: str, embedding_ids: list[str]) -> dict[str, byt
     return read_vectors(session, table, embedding_ids)
 
 
+def _scene_rows(session, file_id: str) -> list[tuple[str, float | None, str]]:
+    return [
+        (row[0], row[1], row[2])
+        for row in session.execute(
+            text(
+                "SELECT id, timestamp_start, vector_table FROM embeddings "
+                "WHERE file_id = :f AND embedding_type = :t"
+            ),
+            {"f": file_id, "t": SCENE_TYPE},
+        ).fetchall()
+    ]
+
+
+def _scene_vectors(session, rows: list[tuple[str, float | None, str]]) -> set[str]:
+    found: set[str] = set()
+    frame_ids = [row[0] for row in rows if row[2] == FRAME_TABLE]
+    clip_ids = [row[0] for row in rows if row[2] != FRAME_TABLE]
+    if frame_ids:
+        found.update(read_frame_vectors(session, frame_ids))
+    if clip_ids:
+        found.update(read_vectors(session, "vec_clip", clip_ids))
+    return found
+
+
 def _scene_times(session, file_id: str) -> list[float]:
-    rows = session.execute(
-        text(
-            "SELECT id, timestamp_start FROM embeddings "
-            "WHERE file_id = :f AND embedding_type = :t AND vector_table = :v"
-        ),
-        {"f": file_id, "t": SCENE_TYPE, "v": SCENE_TABLE},
-    ).fetchall()
+    rows = _scene_rows(session, file_id)
     finite = [
         (embedding_id, float(timestamp))
-        for embedding_id, timestamp in rows
+        for embedding_id, timestamp, _home in rows
         if timestamp is not None and math.isfinite(float(timestamp))
     ]
     if not finite:
         return []
-    vectors = _vector_rows(session, SCENE_TABLE, [row[0] for row in finite])
+    vectors = _scene_vectors(session, rows)
     return [timestamp for embedding_id, timestamp in finite if embedding_id in vectors]
 
 
@@ -136,20 +161,32 @@ def _move_file(file_id: str) -> tuple[int, int]:
             return 0, 0
         vectors = _vector_rows(session, CHANGE_TABLE, [row.id for row in rows])
         drive_keyed = is_clip_drive_keyed(session)
+        to_frame = frames_moved(session)
         moved = deleted = 0
         for row in rows:
             vector = vectors.get(row.id)
             if vector is not None and _movable(row.timestamp_start, scene_times):
-                session.execute(
-                    text(insert_vector_sql(SCENE_TABLE, drive_key=drive_keyed)),
-                    {"id": row.id, "type": SCENE_TYPE, "vec": vector},
-                )
+                if to_frame:
+                    session.execute(
+                        text(insert_frame_sql()),
+                        {
+                            "id": row.id,
+                            "q": quantize_int8(np.frombuffer(vector, dtype=np.float32)),
+                            "h": float16_bytes(np.frombuffer(vector, dtype=np.float32)),
+                        },
+                    )
+                    row.vector_table = FRAME_TABLE
+                else:
+                    session.execute(
+                        text(insert_vector_sql(SCENE_TABLE, drive_key=drive_keyed)),
+                        {"id": row.id, "type": SCENE_TYPE, "vec": vector},
+                    )
+                    row.vector_table = SCENE_TABLE
                 session.execute(
                     text(f"DELETE FROM {CHANGE_TABLE} WHERE embedding_id = :id"),
                     {"id": row.id},
                 )
                 row.embedding_type = SCENE_TYPE
-                row.vector_table = SCENE_TABLE
                 row.timestamp_end = float(row.timestamp_start) + SCENE_SECONDS
                 moved += 1
             else:

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from app.models import Embedding, IndexedFile, VideoFrameScan, VideoFrameText
-from app.vec_partition import read_vectors
+from app.vec_partition import FRAME_TABLE, read_frame_vectors, read_vectors
 
 #: Sections aimed at one per this many seconds of span (SPEC-ADDON-112 step 2).
 DENSITY_SECONDS = 75.0
@@ -226,7 +226,20 @@ def _parse_scan(row: VideoFrameScan | None) -> Scan | None:
 def _frames(
     rows: list[tuple[str, float | None]], table: str, embedding_type: str,
 ) -> tuple[Frame, ...]:
-    vectors = _load_vectors(table, [row[0] for row in rows])
+    wanted = sorted({embedding_id for embedding_id, _ in rows})
+    stored: dict[str, bytes] = {}
+    if wanted:
+        from app.database import get_search_engine
+
+        with get_search_engine().connect() as conn:
+            if table == FRAME_TABLE:
+                stored = read_frame_vectors(conn, wanted)
+            else:
+                stored = read_vectors(conn, table, wanted)
+    vectors = {
+        embedding_id: np.frombuffer(blob, dtype=np.float32)
+        for embedding_id, blob in stored.items()
+    }
     out = [
         Frame(
             embedding_id=embedding_id,
@@ -255,10 +268,11 @@ def load_selection_inputs(file_id: str) -> SelectionInputs:
         duration = session.query(IndexedFile.duration).filter(
             IndexedFile.file_id == file_id
         ).scalar()
-        clip_rows = session.query(Embedding.id, Embedding.timestamp_start).filter(
+        clip_rows = session.query(
+            Embedding.id, Embedding.timestamp_start, Embedding.vector_table,
+        ).filter(
             Embedding.file_id == file_id,
             Embedding.embedding_type == "clip",
-            Embedding.vector_table == "vec_clip",
         ).all()
         change_rows = session.query(Embedding.id, Embedding.timestamp_start).filter(
             Embedding.file_id == file_id,
@@ -293,8 +307,25 @@ def load_selection_inputs(file_id: str) -> SelectionInputs:
         (FrameText(float(start), float(end), body or "") for start, end, body in text_rows),
         key=lambda item: (item.start_time, item.end_time, item.text),
     ))
+    scene_by_home: dict[str, list[tuple[str, float | None]]] = {}
+    for embedding_id, timestamp, home in clip_rows:
+        scene_by_home.setdefault(home if home else "vec_clip", []).append(
+            (embedding_id, timestamp)
+        )
+    scene_candidates = tuple(sorted(
+        (
+            frame
+            for home, home_rows in scene_by_home.items()
+            for frame in _frames(
+                home_rows,
+                home if home in ("vec_clip", FRAME_TABLE) else "vec_clip",
+                "clip",
+            )
+        ),
+        key=lambda frame: (frame.timestamp, frame.embedding_id),
+    ))
     return SelectionInputs(
-        scene_candidates=_frames([(r[0], r[1]) for r in clip_rows], "vec_clip", "clip"),
+        scene_candidates=scene_candidates,
         change_frames=_frames(
             [(r[0], r[1]) for r in change_rows], "vec_clip_change", "clip_change",
         ),

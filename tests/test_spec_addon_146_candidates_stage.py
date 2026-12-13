@@ -104,7 +104,7 @@ def test_spec_addon_146_i5_a_fetch_replaces_the_storyboard_with_the_videos_scene
 
     assert world.clip_seconds(file_id) == _approx(CANDIDATE_SECONDS)
     assert world.clip_seconds(file_id, "clip_change") == []
-    assert set(world.clip_ids(file_id)) <= world.vectors()
+    assert set(world.clip_ids(file_id)) <= world.all_vector_ids()
     assert _flag(world, file_id) is True
     assert world.clip_indexed(file_id) is True
     assert tile_names(file_id) == []

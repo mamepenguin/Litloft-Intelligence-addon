@@ -13,6 +13,8 @@ import textwrap
 
 import pytest
 
+from tests.clip_drive_db import file_drives
+from tests.clip_frame_db import expected_frame_row, frame_rows
 from tests.vec_partition_db import (  # noqa: F401
     MIGRATION_LOG,
     VEC_TABLES,
@@ -21,6 +23,9 @@ from tests.vec_partition_db import (  # noqa: F401
     search_index,
     start,
 )
+from sqlalchemy import text
+
+import numpy as np
 
 # (file_id, mime, [(embedding_id, embedding_type, vec table)])
 FILES = [
@@ -79,6 +84,18 @@ def _seed(index, *, tables=VEC_TABLES, orphans=True, keyed=False) -> dict:
 
 def _estimated_bytes(index, expected) -> int:
     return sum(len(rows) * index.dim(t) * 4 for t, rows in expected.items() if rows)
+
+
+def _assert_after_start(index, expected) -> None:
+    """The keyed tables after a start, whose frame move takes the ``clip`` rows."""
+    drives = file_drives(index)
+    clip_rows = {i: v for i, v in expected["vec_clip"].items() if v[0] != "clip"}
+    frames = {
+        i: expected_frame_row(drives.get(i), np.frombuffer(v[1], dtype=np.float32))
+        for i, v in expected["vec_clip"].items() if v[0] == "clip"
+    }
+    assert index.keyed("vec_clip") == clip_rows
+    assert frame_rows(index) == frames
 
 
 def _messages(caplog, pattern) -> list[re.Match]:
@@ -172,7 +189,10 @@ def test_spec_addon_022_a_start_on_partitioned_tables_changes_nothing_and_logs_n
     start()
 
     for table in VEC_TABLES:
-        assert search_index.keyed(table) == expected[table]
+        if table == "vec_clip":
+            _assert_after_start(search_index, expected)
+        else:
+            assert search_index.keyed(table) == expected[table]
     assert _migration_records(caplog) == []
 
 
@@ -232,7 +252,10 @@ def test_spec_addon_022_a_failure_after_a_drop_leaves_both_tables_as_they_were(s
     start()
 
     for table in VEC_TABLES:
-        assert search_index.keyed(table) == expected[table]
+        if table == "vec_clip":
+            _assert_after_start(search_index, expected)
+        else:
+            assert search_index.keyed(table) == expected[table]
 
 
 def test_spec_addon_022_a_process_killed_mid_migration_leaves_both_tables_as_they_were(
@@ -276,7 +299,10 @@ def test_spec_addon_022_a_process_killed_mid_migration_leaves_both_tables_as_the
     start()
 
     for table in VEC_TABLES:
-        assert search_index.keyed(table) == expected[table]
+        if table == "vec_clip":
+            _assert_after_start(search_index, expected)
+        else:
+            assert search_index.keyed(table) == expected[table]
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +355,10 @@ def test_spec_addon_022_exactly_four_times_the_vectors_free_is_enough(
     start()
 
     for table in VEC_TABLES:
-        assert search_index.keyed(table) == expected[table]
+        if table == "vec_clip":
+            _assert_after_start(search_index, expected)
+        else:
+            assert search_index.keyed(table) == expected[table]
     (start_line,) = _messages(caplog, START_LINE)
     assert int(start_line.group(2)) == estimate
 

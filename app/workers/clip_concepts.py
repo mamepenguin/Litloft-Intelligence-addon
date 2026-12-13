@@ -28,7 +28,7 @@ from sqlalchemy import text as sql_text
 from app.config import settings
 from app.database import get_litloft_db, get_search_db
 from app.models import Embedding
-from app.vec_partition import read_vectors
+from app.vec_partition import FRAME_TABLE, read_frame_vectors, read_vectors
 from app.workers.clip import embed_text_clip
 
 logger = logging.getLogger(__name__)
@@ -223,7 +223,7 @@ def check_idle_unload() -> None:
 
 
 def load_file_clip_vectors(file_id: str) -> list[np.ndarray]:
-    """Load all CLIP embeddings stored for a file from vec_clip.
+    """Load all CLIP embeddings stored for a file from their homes.
 
     Shared by both concept scoring (this module) and k-NN tag
     recommendation (``app.workers.tag_knn``) so a file's vectors are
@@ -232,22 +232,26 @@ def load_file_clip_vectors(file_id: str) -> list[np.ndarray]:
     """
     with get_search_db() as session:
         embeddings = (
-            session.query(Embedding.id)
+            session.query(Embedding.id, Embedding.vector_table)
             .filter(
                 Embedding.file_id == file_id,
                 Embedding.embedding_type == "clip",
             )
             .all()
         )
-        embedding_ids = [e.id for e in embeddings]
+        rows = [(e.id, e.vector_table) for e in embeddings]
 
-    if not embedding_ids:
+    if not rows:
         return []
 
     from app.database import get_search_engine
 
+    frame_ids = [embedding_id for embedding_id, home in rows if home == FRAME_TABLE]
+    clip_ids = [embedding_id for embedding_id, home in rows if home != FRAME_TABLE]
+
     with get_search_engine().connect() as conn:
-        stored = read_vectors(conn, "vec_clip", embedding_ids)
+        stored = read_vectors(conn, "vec_clip", clip_ids) if clip_ids else {}
+        stored.update(read_frame_vectors(conn, frame_ids))
     return [
         np.frombuffer(blob, dtype=np.float32)
         for blob in stored.values()

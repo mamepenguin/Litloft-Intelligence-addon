@@ -30,12 +30,16 @@ from app.workers.clip import embed_text_clip
 from app.workers.embedder import embed_query
 from app.workers.whisper import LOFT_MIME
 from app.vec_partition import (
+    FRAME_TABLE,
     FRAME_TEXT,
     TEXT_PARTITIONS,
     derived_partition,
+    frame_knn,
     frame_text_row_sql,
+    frames_moved,
     is_clip_drive_keyed,
     is_frame_text_split,
+    read_frame_vectors,
     read_vectors,
 )
 
@@ -658,6 +662,124 @@ def _scoped_vector_rows(
     return kept
 
 
+def _scene_neighbours(
+    engine,
+    query_vector: np.ndarray,
+    vec_bytes: bytes,
+    asked: int,
+    drive: str | None,
+) -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
+    """The moved scene path's thumbnail and frame KNN legs as scored rows."""
+    sql = (
+        "SELECT embedding_id, distance FROM vec_clip "
+        "WHERE vector MATCH :vec AND k = :limit "
+        "AND embedding_type = 'clip_thumbnail'"
+    )
+    params: dict = {"vec": vec_bytes, "limit": asked}
+    if drive is not None:
+        sql += " AND drive = :drive"
+        params["drive"] = drive
+    with engine.connect() as conn:
+        thumbnail_rows = conn.execute(sql_text(sql), params).fetchall()
+        frames = frame_knn(conn, query_vector, asked, drive)
+    thumbnails = [
+        (row[0], _l2_to_cosine_similarity(row[1])) for row in thumbnail_rows
+    ]
+    return thumbnails, frames
+
+
+def _scoped_scene_rows(
+    engine,
+    query_vector: np.ndarray,
+    vec_bytes: bytes,
+    limit: int,
+    scope: list[str],
+    drive: str | None,
+) -> list[tuple[str, float]]:
+    """The scope's best thumbnails and scene frames of either home, as ``(id, score)``.
+
+    Up to ``_SCOPE_EXACT_ROWS`` scope rows are read by id and ranked exactly.
+    Above that the thumbnail and frame legs are widened, keeping their in-scope
+    rows, until ``limit`` survive or both legs are exhausted.
+    """
+    scope_json = json.dumps(scope)
+    with engine.connect() as conn:
+        count = conn.execute(
+            sql_text(
+                "SELECT COUNT(*) FROM embeddings WHERE "
+                "file_id IN (SELECT value FROM json_each(:scope)) "
+                "AND embedding_type IN ('clip', 'clip_thumbnail')"
+            ),
+            {"scope": scope_json},
+        ).scalar_one()
+
+    if count <= _SCOPE_EXACT_ROWS:
+        with engine.connect() as conn:
+            homes = conn.execute(
+                sql_text(
+                    "SELECT id, vector_table FROM embeddings WHERE "
+                    "file_id IN (SELECT value FROM json_each(:scope)) "
+                    "AND embedding_type IN ('clip', 'clip_thumbnail')"
+                ),
+                {"scope": scope_json},
+            ).fetchall()
+            stored = {
+                **read_frame_vectors(
+                    conn,
+                    [emb_id for emb_id, home in homes if home == FRAME_TABLE],
+                ),
+                **read_vectors(
+                    conn, "vec_clip",
+                    [emb_id for emb_id, home in homes if home == "vec_clip"],
+                ),
+            }
+        q = np.asarray(query_vector, dtype=np.float32)
+        scored = [
+            (
+                embedding_id,
+                float(
+                    1.0
+                    - float(np.sum((q - np.frombuffer(blob, dtype=np.float32)) ** 2))
+                    / 2.0
+                ),
+            )
+            for embedding_id, blob in stored.items()
+        ]
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        return scored[:limit]
+
+    sizes = sorted(
+        {min(limit * factor, _SCOPE_FETCH_MAX) for factor in _SCOPE_FETCH_FACTORS}
+        | {_SCOPE_FETCH_MAX}
+    )
+    in_scope = set(scope)
+    kept: list[tuple[str, float]] = []
+    for asked in sizes:
+        thumbnails, frames = _scene_neighbours(
+            engine, query_vector, vec_bytes, asked, drive,
+        )
+        with engine.connect() as conn:
+            found = embeddings_by_id(
+                conn,
+                (emb_id for emb_id, _ in (*thumbnails, *frames)),
+                Embedding.id,
+                Embedding.file_id,
+            )
+            visible = {emb_id for emb_id, file_id in found if file_id in in_scope}
+        merged = [
+            (emb_id, score)
+            for emb_id, score in (*thumbnails, *frames)
+            if emb_id in visible
+        ]
+        merged.sort(key=lambda item: (-item[1], item[0]))
+        kept = merged[:asked][:limit]
+        if len(kept) >= limit or (
+            len(thumbnails) < asked and len(frames) < asked
+        ):
+            break
+    return kept
+
+
 @dataclass
 class _VectorMatch:
     """Internal vector search match."""
@@ -971,9 +1093,12 @@ def _vector_search_clip(
     vec_bytes = query_vector.tobytes()
 
     keyed_drive_knn = False
-    if include_scene_clip and drive and file_id_constraint is None:
+    moved = False
+    if include_scene_clip:
         with engine.connect() as conn:
-            keyed_drive_knn = is_clip_drive_keyed(conn)
+            moved = frames_moved(conn)
+            if not moved and drive and file_id_constraint is None:
+                keyed_drive_knn = is_clip_drive_keyed(conn)
 
     if include_scene_clip:
         if keyed_drive_knn:
@@ -1002,7 +1127,21 @@ def _vector_search_clip(
             "ORDER BY distance"
         )
 
-    if file_id_constraint is not None:
+    scores: dict[str, float] | None = None
+    if include_scene_clip and moved and file_id_constraint is not None:
+        rows = _scoped_scene_rows(
+            engine, query_vector, vec_bytes, limit, file_id_constraint, drive,
+        )
+        scores = dict(rows)
+    elif include_scene_clip and moved:
+        thumbnails, frames = _scene_neighbours(
+            engine, query_vector, vec_bytes, limit, drive,
+        )
+        rows = sorted(
+            [*thumbnails, *frames], key=lambda item: (-item[1], item[0]),
+        )[:limit]
+        scores = dict(rows)
+    elif file_id_constraint is not None:
         rows = _scoped_vector_rows(
             engine,
             table="vec_clip",
@@ -1036,7 +1175,8 @@ def _vector_search_clip(
         return []
 
     embedding_ids = [row[0] for row in rows]
-    distances = {row[0]: row[1] for row in rows}
+    if scores is None:
+        distances = {row[0]: row[1] for row in rows}
 
     search_config = settings.search
     # min_score_clip is NOT loosened in recall mode (see docstring).
@@ -1070,7 +1210,10 @@ def _vector_search_clip(
 
         candidates: list[_VectorMatch] = []
         for emb in embeddings:
-            score = _l2_to_cosine_similarity(distances.get(emb.id, 2.0))
+            if scores is not None:
+                score = scores.get(emb.id, -1.0)
+            else:
+                score = _l2_to_cosine_similarity(distances.get(emb.id, 2.0))
             min_score = min_score_by_type.get(
                 emb.embedding_type,
                 search_config.min_score_clip,
@@ -3245,6 +3388,12 @@ def _find_similar_by_embedding(
         else "vec_text"
     )
 
+    moved = False
+    engine = get_search_engine()
+    if embedding_type == "clip":
+        with engine.connect() as conn:
+            moved = frames_moved(conn)
+
     # For whisper embeddings, skip if transcript is too short to be meaningful.
     # BGM-only files often produce a single spurious word ("you", "the", etc.)
     # whose embedding matches everything.
@@ -3267,7 +3416,7 @@ def _find_similar_by_embedding(
     # Get the source file's embedding IDs
     with get_search_db_read() as session:
         source_embeddings = (
-            session.query(Embedding.id)
+            session.query(Embedding.id, Embedding.vector_table)
             .filter(
                 Embedding.file_id == file_id,
                 Embedding.embedding_type == embedding_type,
@@ -3281,21 +3430,42 @@ def _find_similar_by_embedding(
     embedding_ids = [e.id for e in source_embeddings]
 
     # Retrieve vectors and compute average
-    engine = get_search_engine()
     vectors: list[np.ndarray] = []
 
-    with engine.connect() as conn:
-        for eid in embedding_ids:
-            row = conn.execute(
-                sql_text(
-                    f"SELECT vector FROM {vec_table} "
-                    f"WHERE embedding_id = :eid"
+    if moved:
+        with engine.connect() as conn:
+            stored = {
+                **read_frame_vectors(
+                    conn,
+                    [
+                        e.id for e in source_embeddings
+                        if e.vector_table == FRAME_TABLE
+                    ],
                 ),
-                {"eid": eid},
-            ).fetchone()
-            if row and row[0]:
-                vec = np.frombuffer(row[0], dtype=np.float32)
-                vectors.append(vec)
+                **read_vectors(
+                    conn, "vec_clip",
+                    [
+                        e.id for e in source_embeddings
+                        if e.vector_table != FRAME_TABLE
+                    ],
+                ),
+            }
+        vectors = [
+            np.frombuffer(blob, dtype=np.float32) for blob in stored.values()
+        ]
+    else:
+        with engine.connect() as conn:
+            for eid in embedding_ids:
+                row = conn.execute(
+                    sql_text(
+                        f"SELECT vector FROM {vec_table} "
+                        f"WHERE embedding_id = :eid"
+                    ),
+                    {"eid": eid},
+                ).fetchone()
+                if row and row[0]:
+                    vec = np.frombuffer(row[0], dtype=np.float32)
+                    vectors.append(vec)
 
     if not vectors:
         return []
@@ -3316,32 +3486,45 @@ def _find_similar_by_embedding(
     source_count = len(embedding_ids)
     base_limit = source_count + limit + 20
     distances: dict[str, float] = {}
+    frame_scores: dict[str, float] | None = None
+    found_ids: list[str] = []
 
     for factor in _NEIGHBOUR_FETCH_FACTORS:
         asked = min(base_limit * factor, _NEIGHBOUR_FETCH_MAX)
-        with engine.connect() as conn:
-            rows = conn.execute(
-                sql_text(
-                    f"SELECT embedding_id, distance "
-                    f"FROM {vec_table} "
-                    f"WHERE vector MATCH :vec AND k = :k "
-                    f"AND embedding_type = :type "
-                    f"ORDER BY distance"
-                ),
-                {"vec": avg_vector.tobytes(), "k": asked, "type": embedding_type},
-            ).fetchall()
+        if moved:
+            with engine.connect() as conn:
+                scored = frame_knn(conn, avg_vector, asked, None)
+            if not scored:
+                return []
+            frame_scores = dict(scored)
+            found_ids = list(frame_scores)
+            reached_end = len(scored) < asked
+        else:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    sql_text(
+                        f"SELECT embedding_id, distance "
+                        f"FROM {vec_table} "
+                        f"WHERE vector MATCH :vec AND k = :k "
+                        f"AND embedding_type = :type "
+                        f"ORDER BY distance"
+                    ),
+                    {"vec": avg_vector.tobytes(), "k": asked, "type": embedding_type},
+                ).fetchall()
 
-        if not rows:
-            return []
+            if not rows:
+                return []
 
-        distances = {row[0]: row[1] for row in rows}
-        if asked >= _NEIGHBOUR_FETCH_MAX or len(rows) < asked:
+            distances = {row[0]: row[1] for row in rows}
+            found_ids = list(distances)
+            reached_end = len(rows) < asked
+        if asked >= _NEIGHBOUR_FETCH_MAX or reached_end:
             # The table has nothing further to give.
             break
         with get_search_db_read() as session:
             usable = {
                 fid for _, fid in _visible_neighbours(
-                    session, list(distances), embedding_type, file_id, drive,
+                    session, found_ids, embedding_type, file_id, drive,
                 )
             }
         if len(usable) >= limit:
@@ -3351,12 +3534,15 @@ def _find_similar_by_embedding(
     # another drive's files cannot move their gap, margin or spread.
     with get_search_db_read() as session:
         neighbours = _visible_neighbours(
-            session, list(distances), embedding_type, file_id, drive,
+            session, found_ids, embedding_type, file_id, drive,
         )
 
         file_best_score: dict[str, float] = {}
         for emb_id, neighbour_file_id in neighbours:
-            score = _l2_to_cosine_similarity(distances.get(emb_id, 2.0))
+            if frame_scores is not None:
+                score = frame_scores[emb_id]
+            else:
+                score = _l2_to_cosine_similarity(distances.get(emb_id, 2.0))
             if score > file_best_score.get(neighbour_file_id, 0.0):
                 file_best_score[neighbour_file_id] = score
 

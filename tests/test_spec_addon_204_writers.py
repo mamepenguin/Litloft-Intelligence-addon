@@ -36,6 +36,11 @@ from tests.clip_drive_db import (
     rows,
     unkey,
 )
+from tests.clip_frame_db import (
+    expected_frame_row,
+    frame_rows,
+    set_unmoved,
+)
 from tests.scene_sections_db import Video, basis
 from tests.search_endpoint_db import api, patch_everywhere  # noqa: F401
 from tests.vec_partition_db import (  # noqa: F401
@@ -121,6 +126,7 @@ def test_spec_addon_204_i5_a_scene_frame_written_by_the_clip_worker_carries_the_
     clip_ready, tmp_path,
 ):
     hand_key(clip_ready)
+    set_unmoved(clip_ready)
     video = tmp_path / "cut.mp4"
     subprocess.run(
         [
@@ -392,6 +398,7 @@ def _seed_mover(index) -> tuple[Frames, set[str], dict]:
     """``mv`` on HOME with 3 scene frames, a thumbnail and one row on a stale drive;
     ``stay`` on HOME is not moved."""
     hand_key(index)
+    set_unmoved(index)
     f = Frames(index)
     mine = {
         f.frame("mv", 10.0, 0.95, drive=HOME),
@@ -514,11 +521,13 @@ async def test_spec_addon_204_i5_a_promoted_change_frame_carries_its_files_drive
     vid.clip(0.0, basis(dim, 0)).clip(100.0, basis(dim, 1)).clip(200.0, basis(dim, 2))
     vid.change(50.0, basis(dim, 10))
     vid.commit()
-    vector = basis(dim, 10).tobytes()
 
     async with main.lifespan(main.app):
         moved = await _until(lambda: _change_rows(search_index) == [])
         await asyncio.sleep(0.5)
 
     assert moved, _change_rows(search_index)
-    assert rows(search_index)["chg_vid_50"] == ("clip", OTHER, vector)
+    assert frame_rows(search_index)["chg_vid_50"] == expected_frame_row(
+        OTHER, basis(dim, 10),
+    )
+    assert "chg_vid_50" not in rows(search_index)

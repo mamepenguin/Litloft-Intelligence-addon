@@ -17,7 +17,7 @@ from app.embedding_lookup import embeddings_by_id, files_by_id
 from app.models import Embedding, IndexedFile
 from app.schemas import SceneSegment, SceneSegmentsResponse
 from app.search import _CLIP_DRIVE_FETCH_MAX, _l2_to_cosine_similarity
-from app.vec_partition import is_clip_drive_keyed
+from app.vec_partition import frame_knn, frames_moved, is_clip_drive_keyed
 
 MAX_GAP_SECONDS = 45.0
 SEGMENT_TAIL_SECONDS = 30.0
@@ -78,14 +78,19 @@ def _seeds(query_vector, drive: str) -> tuple[list[_Seed], int, float | None]:
     """Eligible KNN rows with their scores, best first, the row count the KNN
     returned, and the score of its last row."""
     with get_search_engine().connect() as conn:
-        params = {"vec": query_vector.tobytes(), "limit": _CLIP_DRIVE_FETCH_MAX}
-        if is_clip_drive_keyed(conn):
-            sql = _DRIVE_KNN_SQL
-            params["drive"] = drive
+        moved = frames_moved(conn)
+        if moved:
+            scored = frame_knn(conn, query_vector, _CLIP_DRIVE_FETCH_MAX, drive)
+            scores = dict(scored)
         else:
-            sql = _KNN_SQL
-        rows = conn.execute(sql_text(sql), params).fetchall()
-    scores = {row[0]: _l2_to_cosine_similarity(row[1]) for row in rows}
+            params = {"vec": query_vector.tobytes(), "limit": _CLIP_DRIVE_FETCH_MAX}
+            if is_clip_drive_keyed(conn):
+                sql = _DRIVE_KNN_SQL
+                params["drive"] = drive
+            else:
+                sql = _KNN_SQL
+            rows = conn.execute(sql_text(sql), params).fetchall()
+            scores = {row[0]: _l2_to_cosine_similarity(row[1]) for row in rows}
     seeds: dict[str, _Seed] = {}
     with get_search_db_read() as session:
         found = [
@@ -115,8 +120,13 @@ def _seeds(query_vector, drive: str) -> tuple[list[_Seed], int, float | None]:
             if file_id in eligible:
                 seeds[emb_id] = _Seed(file_id, timestamp, scores[emb_id])
     ordered = [seeds[i] for i in scores if i in seeds]
-    last_score = _l2_to_cosine_similarity(rows[-1][1]) if rows else None
-    return ordered, len(rows), last_score
+    if moved:
+        last_score = scored[-1][1] if scored else None
+        fetched = len(scored)
+    else:
+        last_score = _l2_to_cosine_similarity(rows[-1][1]) if rows else None
+        fetched = len(rows)
+    return ordered, fetched, last_score
 
 
 def _frame_times(file_ids: list[str]) -> dict[str, list[float]]:

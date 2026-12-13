@@ -21,6 +21,7 @@ from sqlalchemy import text
 import app.database as database
 from app.config import FrameExtractionConfig, IndexingConfig
 from app.models import IndexedFile
+from tests.clip_frame_db import FRAME_TABLE
 from tests.ocr_fixtures import pillow_real  # noqa: F401 - the usefixtures marker resolves it
 from tests.search_endpoint_db import patch_everywhere
 from tests.test_spec_addon_111_frame_scan_task import _encode
@@ -166,6 +167,13 @@ class Leg:
     def times(self, file_id: str = "vid1") -> list[float]:
         return [t for _, t, _ in self.rows(file_id)]
 
+    def stored_ids(self) -> set[str]:
+        """Every frame id with a vector in either home."""
+        found = set(self.index.vectors("vec_clip"))
+        if self.index.create_sql(FRAME_TABLE):
+            found |= set(self.index.vectors(FRAME_TABLE))
+        return found
+
 
 @pytest.fixture()
 def leg(search_index, monkeypatch, tmp_path, make_settings):  # noqa: F811
@@ -190,7 +198,7 @@ def test_spec_addon_144_i1_the_fill_splits_each_long_gap_evenly(leg, media):
     assert sorted(leg.extracted) == _approx(GRADIENT_FILL)
     for _, start, end in leg.rows():
         assert end == pytest.approx(start + 30)
-    assert set(r[0] for r in leg.rows()) <= set(leg.index.vectors("vec_clip"))
+    assert set(r[0] for r in leg.rows()) <= leg.stored_ids()
 
 
 BOUNDARIES = {

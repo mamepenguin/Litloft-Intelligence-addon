@@ -26,6 +26,7 @@ from sqlalchemy import text
 import app.database as database
 from app.config import FeaturesConfig, LLMConfig
 from app.models import Embedding
+from tests.clip_frame_db import FRAME_TABLE
 from tests.loft_media_world import GIB, FreeSpace, LoftWorld, fetch
 from tests.ocr_fixtures import pillow_real  # noqa: F401 - the usefixtures marker resolves it
 from tests.search_endpoint_db import patch_everywhere
@@ -168,6 +169,13 @@ class World:
     def vectors(self) -> set[str]:
         return set(self.loft.index.vectors("vec_clip"))
 
+    def all_vector_ids(self) -> set[str]:
+        """Every id with a vector in either home."""
+        found = self.vectors()
+        if self.loft.index.create_sql(FRAME_TABLE):
+            found |= set(self.loft.index.vectors(FRAME_TABLE))
+        return found
+
     def other_rows(self, file_id: str) -> set[str]:
         with self.loft.index.engine.connect() as conn:
             return {r[0] for r in conn.execute(text(
@@ -231,7 +239,7 @@ def test_spec_addon_121_i1_a_fetch_writes_the_candidates_and_tiles_the_leg_write
     assert len(tile_names(fetched)) == len(KEPT_SECONDS)
     assert tile_bytes(fetched) == tile_bytes(by_leg)
     assert leftover_dirs(fetched) == []
-    vectors = world.vectors()
+    vectors = world.all_vector_ids()
     assert set(world.clip_ids(fetched)) <= vectors
     assert set(world.clip_ids(by_leg)) <= vectors
     assert len(world.clip_ids(fetched)) == len(world.clip_ids(by_leg))

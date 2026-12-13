@@ -33,6 +33,7 @@ from app.models import Embedding, IndexedFile
 from app.rag import coarse_retriever as cr_mod
 from app.workers import tag_knn
 from tests.vec_partition_db import at_distance, search_index, unit  # noqa: F401
+from tests.clip_frame_db import set_unmoved
 
 HOME = "home"
 OTHER = "elsewhere"
@@ -69,6 +70,7 @@ class World:
 
     def __init__(self, index):
         self.index = index
+        set_unmoved(index)
         self.clip_dim = index.dim("vec_clip")
         self.text_dim = index.dim("vec_text")
         self._files: dict[str, dict] = {}

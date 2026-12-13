@@ -19,8 +19,10 @@ import numpy as np
 import pytest
 from sqlalchemy import text
 
+from tests.clip_frame_db import FRAME_TABLE, expected_frame_row, frame_rows
 from tests.scene_sections_db import Video, basis
 from tests.search_endpoint_db import DRIVE, api, patch_everywhere  # noqa: F401 - fixture
+from app.vec_partition import quantize_int8
 from tests.vec_partition_db import search_index  # noqa: F401 - fixture
 
 LOFT_MIME = "application/vnd.litloft.loft+json"
@@ -134,15 +136,25 @@ async def test_spec_addon_145_i3_far_change_frames_become_scene_candidates_and_t
         r[0]: r for f in ("vid", "loft") for r in _rows(search_index, f) if r[1] == "clip"
     }
     for emb_id, t in MOVED.items():
-        assert clip_rows[emb_id][2:] == ("vec_clip", pytest.approx(t),
+        assert clip_rows[emb_id][2:] == (FRAME_TABLE, pytest.approx(t),
                                          pytest.approx(t + 30), "x"), emb_id
     assert not DELETED & {r[0] for f in ("vid",) for r in _rows(search_index, f)}
     assert search_index.vectors("vec_clip_change") == {}
-    keyed = search_index.keyed("vec_clip")
+    stored = frame_rows(search_index)
     for emb_id in MOVED:
-        assert keyed[emb_id] == ("clip", vectors[emb_id].astype(np.float32).tobytes())
-        assert search_index.knn("vec_clip", vectors[emb_id], 1, "clip") == [emb_id]
-    assert _rows(search_index, "plain") == plain_before
+        assert stored[emb_id] == expected_frame_row("family", vectors[emb_id])
+    probe = {
+        emb_id: quantize_int8(vectors[emb_id]) for emb_id in MOVED
+    }
+    with search_index.engine.connect() as conn:
+        for emb_id, q in probe.items():
+            assert [r[0] for r in conn.execute(text(
+                f"SELECT embedding_id FROM {FRAME_TABLE} WHERE vector MATCH vec_int8(:v) "
+                "AND k = 1 AND drive = :d"
+            ), {"v": q, "d": "family"})] == [emb_id]
+    assert [r[:2] + r[3:] for r in _rows(search_index, "plain")] \
+        == [r[:2] + r[3:] for r in plain_before]
+    assert {r[2] for r in _rows(search_index, "plain")} == {FRAME_TABLE}
     assert {f: _pool_view(api, f) for f in ("vid", "loft", "plain")} == before
     assert clears.count == 1
 
