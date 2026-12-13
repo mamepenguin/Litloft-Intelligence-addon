@@ -3472,10 +3472,9 @@ def _find_similar_by_embedding(
 
     # Average and normalize
     avg_vector = np.mean(vectors, axis=0)
-    if not moved:
-        norm = np.linalg.norm(avg_vector)
-        if norm > 0:
-            avg_vector = avg_vector / norm
+    norm = np.linalg.norm(avg_vector)
+    if norm > 0:
+        avg_vector = avg_vector / norm
 
     # Query for nearest neighbors.
     # Must fetch enough to look past the source file's own embeddings
@@ -3550,83 +3549,82 @@ def _find_similar_by_embedding(
         if not file_best_score:
             return []
 
-        if frame_scores is None:
-            # --- Quality filters ---
+        # --- Quality filters ---
 
-            # 1. Remove near-identical scores (score >= 0.999) — these are
-            #    duplicate embeddings from empty/trivial content (e.g. BGM
-            #    files where Whisper outputs the same single word)
-            file_best_score = {
-                fid: s for fid, s in file_best_score.items() if s < 0.999
-            }
+        # 1. Remove near-identical scores (score >= 0.999) — these are
+        #    duplicate embeddings from empty/trivial content (e.g. BGM
+        #    files where Whisper outputs the same single word)
+        file_best_score = {
+            fid: s for fid, s in file_best_score.items() if s < 0.999
+        }
 
-            if not file_best_score:
+        if not file_best_score:
+            return []
+
+        # 2. Absolute minimum score: below this, similarity is not
+        #    meaningful regardless of relative ranking
+        min_similar_score = 0.70
+        file_best_score = {
+            fid: s for fid, s in file_best_score.items()
+            if s >= min_similar_score
+        }
+
+        if not file_best_score:
+            return []
+
+        # 3. Score gap analysis: if many candidates all have flat scores,
+        #    the embedding doesn't meaningfully distinguish files.
+        #    Only apply when there are enough candidates to compute
+        #    a meaningful gap (>= 5); with few candidates, the absolute
+        #    min_score threshold is sufficient.
+        #    Skip when top_score is very high — uniform-high scores then
+        #    mean "everything is genuinely similar" (e.g. long-running
+        #    anime series with many episodes), not a non-discriminating
+        #    embedding.
+        scores = list(file_best_score.values())
+        top_score = max(scores)
+        uniform_high_threshold = 0.85
+
+        if len(scores) >= 5 and top_score < uniform_high_threshold:
+            mean_score = sum(scores) / len(scores)
+            gap = top_score - mean_score
+
+            if gap < 0.01:
+                logger.debug(
+                    "Similar search gap too small (%.4f) for %s via %s, "
+                    "discarding %d candidates",
+                    gap, file_id, embedding_type, len(scores),
+                )
                 return []
 
-            # 2. Absolute minimum score: below this, similarity is not
-            #    meaningful regardless of relative ranking
-            min_similar_score = 0.70
-            file_best_score = {
-                fid: s for fid, s in file_best_score.items()
-                if s >= min_similar_score
-            }
+        # 4. Margin cutoff: keep only results within margin of top score
+        margin = 0.05
+        file_best_score = {
+            fid: s for fid, s in file_best_score.items()
+            if s >= top_score - margin
+        }
 
-            if not file_best_score:
+        if not file_best_score:
+            return []
+
+        # 5. Spread check: if many candidates remain and all are
+        #    bunched within a narrow band, the embedding doesn't
+        #    meaningfully distinguish them. Use coefficient of
+        #    variation (std/mean) which captures spread relative
+        #    to the score level. Same uniform-high carve-out as the
+        #    gap check above.
+        scores = list(file_best_score.values())
+        if len(scores) >= 5 and top_score < uniform_high_threshold:
+            s_mean = sum(scores) / len(scores)
+            s_std = (sum((s - s_mean) ** 2 for s in scores) / len(scores)) ** 0.5
+            cv = s_std / s_mean if s_mean > 0 else 0.0
+            if cv < 0.01:
+                logger.debug(
+                    "Similar search CV too small (%.4f) for %s via %s, "
+                    "discarding %d candidates",
+                    cv, file_id, embedding_type, len(scores),
+                )
                 return []
-
-            # 3. Score gap analysis: if many candidates all have flat scores,
-            #    the embedding doesn't meaningfully distinguish files.
-            #    Only apply when there are enough candidates to compute
-            #    a meaningful gap (>= 5); with few candidates, the absolute
-            #    min_score threshold is sufficient.
-            #    Skip when top_score is very high — uniform-high scores then
-            #    mean "everything is genuinely similar" (e.g. long-running
-            #    anime series with many episodes), not a non-discriminating
-            #    embedding.
-            scores = list(file_best_score.values())
-            top_score = max(scores)
-            uniform_high_threshold = 0.85
-
-            if len(scores) >= 5 and top_score < uniform_high_threshold:
-                mean_score = sum(scores) / len(scores)
-                gap = top_score - mean_score
-
-                if gap < 0.01:
-                    logger.debug(
-                        "Similar search gap too small (%.4f) for %s via %s, "
-                        "discarding %d candidates",
-                        gap, file_id, embedding_type, len(scores),
-                    )
-                    return []
-
-            # 4. Margin cutoff: keep only results within margin of top score
-            margin = 0.05
-            file_best_score = {
-                fid: s for fid, s in file_best_score.items()
-                if s >= top_score - margin
-            }
-
-            if not file_best_score:
-                return []
-
-            # 5. Spread check: if many candidates remain and all are
-            #    bunched within a narrow band, the embedding doesn't
-            #    meaningfully distinguish them. Use coefficient of
-            #    variation (std/mean) which captures spread relative
-            #    to the score level. Same uniform-high carve-out as the
-            #    gap check above.
-            scores = list(file_best_score.values())
-            if len(scores) >= 5 and top_score < uniform_high_threshold:
-                s_mean = sum(scores) / len(scores)
-                s_std = (sum((s - s_mean) ** 2 for s in scores) / len(scores)) ** 0.5
-                cv = s_std / s_mean if s_mean > 0 else 0.0
-                if cv < 0.01:
-                    logger.debug(
-                        "Similar search CV too small (%.4f) for %s via %s, "
-                        "discarding %d candidates",
-                        cv, file_id, embedding_type, len(scores),
-                    )
-                    return []
 
         # Get file metadata for matched files
         query = session.query(IndexedFile).filter(

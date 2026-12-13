@@ -706,6 +706,7 @@ def move_clip_frames(engine: Engine, db_path: str) -> None:
         except Exception:
             logger.exception("clip frame move failed; retrying at next start")
         finally:
+            _checkpoint(dbapi)
             dbapi.isolation_level = previous
     finally:
         raw.close()
@@ -757,9 +758,7 @@ def _move_clip_frames(conn: sqlite3.Connection, db_path: str) -> None:
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
-            _checkpoint(conn)
             raise
-        _checkpoint(conn)
     finally:
         conn.execute(f"PRAGMA cache_size = {int(previous_cache)}")
 

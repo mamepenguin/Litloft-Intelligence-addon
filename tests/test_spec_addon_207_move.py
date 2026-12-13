@@ -454,6 +454,16 @@ def test_spec_addon_207_i2_the_move_leaves_a_zero_byte_wal(search_index):
     assert search_index.wal_bytes() == 0
 
 
+def test_spec_addon_207_i2_a_start_that_only_writes_the_flag_leaves_a_zero_byte_wal(search_index):
+    set_unmoved(search_index)
+    search_index.engine.dispose()
+
+    start()
+
+    assert moved_flag(search_index) == "1"
+    assert search_index.wal_bytes() == 0
+
+
 def test_spec_addon_207_i2_a_second_start_in_the_moved_state_writes_no_vector_table(
     search_index, caplog,
 ):

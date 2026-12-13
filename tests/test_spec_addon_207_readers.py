@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 
+import numpy as np
 import pytest
 
 from app import search as search_mod
@@ -129,10 +130,10 @@ def test_spec_addon_207_item_10_similar_files_by_clip_average_the_sources_frames
     dim = lib.dim
     lib.frame("src", 1.0, basis(dim, 0))
     lib.frame("src", 2.0, basis(dim, 1))
-    q = (basis(dim, 0) + basis(dim, 1)) / 2.0
+    q = (basis(dim, 0) + basis(dim, 1)) / np.float32(np.sqrt(2.0))
     want = {}
-    for i in range(4):
-        v = not_half_representable(dim, 0.80 - 0.05 * i, 10 + i)
+    for i, cos in enumerate((0.95, 0.93, 0.91, 0.80)):
+        v = (cos * q + np.sqrt(1.0 - cos * cos) * basis(dim, 10 + i)).astype(np.float32)
         lib.frame(f"c{i}", 1.0, v)
         want[f"c{i}"] = frame_score(q, v)
     for i in range(40):
@@ -158,10 +159,11 @@ def test_spec_addon_207_item_10_a_source_with_a_straggler_frame_is_read_from_its
     dim = lib.dim
     lib.frame("src", 1.0, basis(dim, 0), home="vec_clip")
     for i in range(3):
-        lib.frame(f"c{i}", 1.0, at_score(dim, 0.80 - 0.05 * i, 10 + i))
+        lib.frame(f"c{i}", 1.0, at_score(dim, 0.90 - 0.02 * i, 10 + i))
+    lib.frame("low", 1.0, at_score(dim, 0.60, 30))
     lib.commit()
 
-    got = [r["file_id"] for r in search_mod._find_similar_by_embedding("src", "clip", 3, HOME)]
+    got = [r["file_id"] for r in search_mod._find_similar_by_embedding("src", "clip", 5, HOME)]
 
     assert got == ["c0", "c1", "c2"]
 

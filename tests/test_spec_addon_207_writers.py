@@ -203,6 +203,13 @@ async def test_spec_addon_207_i5_a_change_frame_promoted_in_the_moved_state_land
 # ---------------------------------------------------------------------------
 
 
+def frame_ids_of_type(index, etype: str) -> set[str]:
+    with index.engine.connect() as conn:
+        return {r[0] for r in conn.execute(
+            text("SELECT id FROM embeddings WHERE embedding_type = :t"), {"t": etype},
+        )}
+
+
 def _two_files(index) -> tuple[set[str], set[str]]:
     set_moved(index)
     lib = Library(index)
@@ -235,6 +242,24 @@ def test_spec_addon_207_i5_purging_a_file_removes_its_frames_from_both_homes(sea
     assert not gone & set(homes(search_index))
     assert {k: v for k, v in frame_rows(search_index).items() if k in kept} == frames_kept
     assert {k: v for k, v in rows(search_index).items() if k in kept} == clip_kept
+    assert kept <= set(homes(search_index))
+
+
+def test_spec_addon_207_i5_a_clip_regenerate_removes_the_files_frames_from_both_homes(search_index):
+    gone, kept = _two_files(search_index)
+    frames = gone & frame_ids_of_type(search_index, "clip")
+    thumbnail = gone - frames
+    frames_kept = {k: v for k, v in frame_rows(search_index).items() if k in kept}
+
+    with database.get_search_db() as session:
+        clip_worker._remove_clip_embeddings(session, "gone")
+        session.commit()
+
+    assert not frames & set(frame_rows(search_index))
+    assert not frames & _vec_clip_ids(search_index)
+    assert not frames & set(homes(search_index))
+    assert thumbnail <= _vec_clip_ids(search_index)
+    assert {k: v for k, v in frame_rows(search_index).items() if k in kept} == frames_kept
     assert kept <= set(homes(search_index))
 
 
