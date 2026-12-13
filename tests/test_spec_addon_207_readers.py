@@ -142,7 +142,7 @@ def test_spec_addon_207_item_10_similar_files_by_clip_average_the_sources_frames
 
     got = {
         r["file_id"]: r["score"]
-        for r in search_mod._find_similar_by_embedding("src", "clip", 3, HOME)
+        for r in search_mod._find_similar_by_embedding("src", "clip", 4, HOME)
     }
 
     nearest = sorted(want, key=lambda f: -want[f])[:3]
