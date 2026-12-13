@@ -14,6 +14,12 @@ from tests.vec_partition_db import (  # noqa: F401
 )
 
 
+# Every row stored without a partition value gets a vec0 chunk of its own, so a
+# repair over the real batch size would write gigabytes of chunks.
+_SMALL_BATCH = 50
+_ROWS_OVER_TWO_BATCHES = 123
+
+
 def _repair():
     from app.indexer import repair_unkeyed_vec_rows
 
@@ -92,8 +98,9 @@ def test_spec_addon_022_repair_with_nothing_to_repair_changes_nothing_and_logs_n
     assert _info_records(caplog) == []
 
 
-def test_spec_addon_022_repair_covers_more_rows_than_one_transaction(search_index):
-    expected = _seed_unkeyed(search_index, 1203)
+def test_spec_addon_022_repair_covers_more_rows_than_one_transaction(search_index, monkeypatch):
+    monkeypatch.setattr("app.vec_partition._REPAIR_BATCH", _SMALL_BATCH)
+    expected = _seed_unkeyed(search_index, _ROWS_OVER_TWO_BATCHES)
 
     _repair()
 
@@ -101,12 +108,13 @@ def test_spec_addon_022_repair_covers_more_rows_than_one_transaction(search_inde
 
 
 def test_spec_addon_022_a_repair_that_fails_loses_no_vector_and_the_next_one_finishes(
-    search_index,
+    search_index, monkeypatch,
 ):
     """One embedding type vec0 cannot take as a partition value makes its re-insert
     fail. Whatever transaction it lands in, every vector is still there afterwards."""
-    expected = _seed_unkeyed(search_index, 1203)
-    bad = "u00700"
+    monkeypatch.setattr("app.vec_partition._REPAIR_BATCH", _SMALL_BATCH)
+    expected = _seed_unkeyed(search_index, _ROWS_OVER_TWO_BATCHES)
+    bad = "u00070"
     search_index.sql("UPDATE embeddings SET embedding_type = x'00' WHERE id = :i", i=bad)
 
     try:

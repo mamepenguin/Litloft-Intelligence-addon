@@ -57,12 +57,14 @@ def _seed(index, table: str, n: int = _ROWS) -> list[str]:
             "t": PARTITIONS[i % len(PARTITIONS)],
             "v": random_vector(dim, i).tobytes(),
         })
+    # A vec_clip row without a drive would get a vec0 chunk of its own.
+    if table == "vec_clip":
+        columns, values = "embedding_id, embedding_type, drive, vector", ":i, :t, 'home', :v"
+    else:
+        columns, values = "embedding_id, embedding_type, vector", ":i, :t, :v"
     with index.engine.begin() as conn:
         conn.execute(
-            text(
-                f"INSERT INTO {table}(embedding_id, embedding_type, vector) "
-                "VALUES (:i, :t, :v)"
-            ),
+            text(f"INSERT INTO {table}({columns}) VALUES ({values})"),
             rows,
         )
     return ids

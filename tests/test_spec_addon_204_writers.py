@@ -245,14 +245,16 @@ def test_spec_addon_204_item_7_the_repair_keys_null_drive_and_null_type_rows_in_
 
 
 def test_spec_addon_204_revised_022_i9_a_repair_that_raises_loses_no_null_drive_row_and_the_next_one_keys_them(
-    search_index,
+    search_index, monkeypatch,
 ):
-    """1,203 NULL-drive rows, more than one transaction of the repair; one file's
-    drive is a value vec0 cannot take as a partition value, so its re-insert fails."""
+    """NULL-drive rows over more than two transactions of the repair; one file's
+    drive is a value vec0 cannot take as a partition value, so its re-insert fails.
+    Each NULL-drive row gets a vec0 chunk of its own, hence the small batch."""
+    monkeypatch.setattr("app.vec_partition._REPAIR_BATCH", 50)
     hand_key(search_index)
     f = Frames(search_index)
-    for i in range(1203):
-        f.frame(f"v{i // 100}", float(i), None, row_drive=NULL,
+    for i in range(123):
+        f.frame(f"v{i // 10}", float(i), None, row_drive=NULL,
                 vector=random_vector(f.dim, 10_000 + i))
     bad = f.frame("bad", 1.0, None, row_drive=NULL, vector=random_vector(f.dim, 1))
     expected = f.expected()
