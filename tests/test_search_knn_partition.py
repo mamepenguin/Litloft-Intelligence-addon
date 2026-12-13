@@ -19,6 +19,7 @@ from app import search as search_mod
 from app.config import SearchConfig
 from app.rag import coarse_retriever as cr_mod
 from tests.frame_text_split_db import set_mixed
+from tests.clip_frame_db import set_unmoved
 from tests.vec_partition_db import (  # noqa: F401
     at_distance,
     search_index,
@@ -35,6 +36,11 @@ PERMISSIVE = dict(
     min_score_clip=-1.0,
     score_cutoff_margin=10.0,
 )
+
+
+@pytest.fixture(autouse=True)
+def _unmoved(search_index):  # noqa: F811
+    set_unmoved(search_index)
 
 
 def _score(d: float) -> float:

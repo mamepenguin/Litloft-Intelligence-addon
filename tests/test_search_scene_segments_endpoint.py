@@ -27,6 +27,7 @@ from tests.search_endpoint_db import (  # noqa: F401
     statements,
 )
 from tests.vec_partition_db import at_distance, unit
+from tests.clip_frame_db import set_unmoved
 
 PATH = "/search/scene-segments"
 SEGMENT_KEYS = {"file_id", "filename", "start", "end", "peak", "score"}
@@ -113,6 +114,7 @@ class World:
 
 @pytest.fixture()
 def world(search_index, monkeypatch):  # noqa: F811
+    set_unmoved(search_index)
     w = World(search_index)
     w.asked = []
 

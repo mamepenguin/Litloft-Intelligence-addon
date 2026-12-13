@@ -27,6 +27,7 @@ from tests.clip_drive_db import (
     unkey,
 )
 from tests.ocr_fixtures import pillow_real  # noqa: F401
+from tests.clip_frame_db import set_unmoved
 from tests.search_endpoint_db import (  # noqa: F401
     api,
     patch_everywhere,
@@ -58,6 +59,7 @@ def _ids(body) -> list[str]:
 def frames(search_index, monkeypatch):  # noqa: F811
     """A keyed ``vec_clip`` and a CLIP text query at ``unit(dim, 0)``."""
     hand_key(search_index)
+    set_unmoved(search_index)
     f = Frames(search_index)
     patch_everywhere(monkeypatch, "embed_text_clip", lambda *_a, **_k: unit(f.dim, 0))
     return f
@@ -170,6 +172,7 @@ def test_spec_addon_204_item_3_the_unkeyed_state_keeps_todays_all_drive_scene_kn
 ):
     """The same frames in both states: keyed, the crowd of another drive takes no
     slot; unkeyed, it fills the KNN as before the change."""
+    set_unmoved(search_index)
     f = Frames(search_index)
     patch_everywhere(monkeypatch, "embed_text_clip", lambda *_a, **_k: unit(f.dim, 0))
     assert is_keyed(search_index), search_index.create_sql("vec_clip")
@@ -244,6 +247,7 @@ def test_spec_addon_204_i3_scene_on_with_a_drive_returns_the_drives_limit_neares
     _use_search_config(monkeypatch, **PERMISSIVE)
     limit = 10
     hand_key(search_index)
+    set_unmoved(search_index)
     f = Frames(search_index)
     dim = f.dim
     own = {}
@@ -275,6 +279,7 @@ def test_spec_addon_204_i3_scene_on_in_the_unkeyed_state_keeps_todays_all_drive_
     _use_search_config(monkeypatch, **PERMISSIVE)
     assert is_keyed(search_index), search_index.create_sql("vec_clip")
     limit = 10
+    set_unmoved(search_index)
     f = Frames(search_index)
     dim = f.dim
     own, foreign = {}, {}
@@ -301,6 +306,7 @@ def test_spec_addon_204_i1_search_with_scene_on_returns_only_the_drives_active_f
     search_index, monkeypatch,  # noqa: F811
 ):
     hand_key(search_index)
+    set_unmoved(search_index)
     f = Frames(search_index)
     dim = f.dim
     text_dim = search_index.dim("vec_text")
@@ -338,6 +344,7 @@ def image_query(search_index, monkeypatch, make_settings, pillow_real):  # noqa:
     ocr_fixtures.install(monkeypatch, lines=())
     importlib.reload(importlib.import_module("app.image_query"))
     hand_key(search_index)
+    set_unmoved(search_index)
     f = Frames(search_index)
     text_dim = search_index.dim("vec_text")
     patch_everywhere(monkeypatch, "embed_image", lambda *_a, **_k: unit(f.dim, 0))

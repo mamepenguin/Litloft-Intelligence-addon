@@ -398,6 +398,7 @@ def _seed_mover(index) -> tuple[Frames, set[str], dict]:
     """``mv`` on HOME with 3 scene frames, a thumbnail and one row on a stale drive;
     ``stay`` on HOME is not moved."""
     hand_key(index)
+    set_unmoved(index)
     f = Frames(index)
     mine = {
         f.frame("mv", 10.0, 0.95, drive=HOME),

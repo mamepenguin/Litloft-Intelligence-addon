@@ -38,6 +38,7 @@ from tests.search_endpoint_db import (  # noqa: F401
     statements,
 )
 from tests.vec_partition_db import at_distance, unit
+from tests.clip_frame_db import set_unmoved
 
 PATH = "/search/by-image"
 AVAILABLE = "/search/by-image/available"
@@ -221,6 +222,7 @@ class Models:
 
 @pytest.fixture()
 def world(search_index):  # noqa: F811
+    set_unmoved(search_index)
     return World(search_index)
 
 

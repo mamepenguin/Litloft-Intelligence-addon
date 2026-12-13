@@ -28,9 +28,15 @@ from tests.test_search_knn_partition import (  # noqa: F401
     clip_index,
 )
 from tests.vec_partition_db import search_index, unit  # noqa: F401
+from tests.clip_frame_db import set_unmoved
 
 FLAT = [0.800 + 0.002 * i for i in range(10)]
 LOW_CV = [0.83] + [0.7995 + 0.00002 * i for i in range(39)]
+
+
+@pytest.fixture(autouse=True)
+def _unmoved(search_index):  # noqa: F811
+    set_unmoved(search_index)
 
 
 def _clip_scene_on(index, mode="precision"):

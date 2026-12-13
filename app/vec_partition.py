@@ -189,6 +189,39 @@ def read_frame_vectors(conn, embedding_ids: Iterable[str]) -> dict[str, bytes]:
     return vectors
 
 
+def frame_score(query_vector, vector16: bytes) -> float:
+    """``1 - |q - w|^2 / 2`` with ``w`` the stored ``vector16`` widened to float32."""
+    q = np.asarray(query_vector, dtype=np.float32)
+    w = np.frombuffer(bytes(vector16), dtype="<f2").astype(np.float32)
+    return float(1.0 - float(np.sum((q - w) ** 2)) / 2.0)
+
+
+def frame_knn(
+    conn, query_vector, k: int, drive: str | None = None,
+) -> list[tuple[str, float]]:
+    """The nearest frame-table rows with their frame scores, best first.
+
+    Ties are ordered by embedding id. Without ``drive`` the rows may come from
+    every drive, NULL-drive rows included.
+    """
+    sql = (
+        f"SELECT embedding_id, vector16 FROM {FRAME_TABLE} "
+        "WHERE vector MATCH vec_int8(:vec) AND k = :k"
+    )
+    params: dict = {"vec": quantize_int8(query_vector), "k": k}
+    if drive is not None:
+        sql += " AND drive = :drive"
+        params["drive"] = drive
+    rows = conn.execute(text(sql), params).fetchall()
+    scored = [
+        (embedding_id, frame_score(query_vector, blob))
+        for embedding_id, blob in rows
+        if blob
+    ]
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    return scored
+
+
 def rekey_frame(conn: Connection, embedding_id: str, drive: str | None) -> bool:
     """Move one frame-table row to ``drive``, keeping both vectors byte for byte.
 

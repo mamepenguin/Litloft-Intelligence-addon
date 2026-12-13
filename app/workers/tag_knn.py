@@ -29,6 +29,7 @@ from sqlalchemy import text as sql_text
 from app.database import get_litloft_db, get_search_db_read, get_search_engine
 from app.embedding_lookup import embeddings_by_id, files_by_id
 from app.models import Embedding, IndexedFile
+from app.vec_partition import frame_knn, frames_moved
 from app.workers.clip_concepts import load_file_clip_vectors
 
 logger = logging.getLogger(__name__)
@@ -143,38 +144,77 @@ def _query_nearest_file_ids(
 
     scores: dict[str, float] = {}
     engine = get_search_engine()
+    with engine.connect() as conn:
+        moved = frames_moved(conn)
     for factor in _FETCH_FACTORS:
         asked = min(base_limit * factor, _FETCH_MAX)
-        with engine.connect() as conn:
-            rows = conn.execute(
-                sql_text(
-                    "SELECT embedding_id, distance FROM vec_clip "
-                    "WHERE vector MATCH :vec "
-                    "ORDER BY distance "
-                    "LIMIT :limit"
+        if moved:
+            with engine.connect() as conn:
+                thumbnail_rows = conn.execute(
+                    sql_text(
+                        "SELECT embedding_id, distance FROM vec_clip "
+                        "WHERE vector MATCH :vec AND k = :limit "
+                        "AND embedding_type = 'clip_thumbnail'"
+                    ),
+                    {
+                        "vec": query_vector.astype(np.float32).tobytes(),
+                        "limit": asked,
+                    },
+                ).fetchall()
+                frames = frame_knn(conn, query_vector, asked, None)
+            legs = [
+                *(
+                    (row[0], 1.0 - (float(row[1]) ** 2) / 2.0)
+                    for row in thumbnail_rows
                 ),
-                {
-                    "vec": query_vector.astype(np.float32).tobytes(),
-                    "limit": asked,
-                },
-            ).fetchall()
+                *frames,
+            ]
+            legs.sort(key=lambda item: (-item[1], item[0]))
+            file_ids = _in_drive_file_ids(
+                [embedding_id for embedding_id, _ in legs[:asked]],
+                source_file_id,
+                drive,
+            )
+            scores = {}
+            for embedding_id, sim in legs[:asked]:
+                file_id = file_ids.get(embedding_id)
+                if file_id is None:
+                    continue
+                if sim > scores.get(file_id, -1.0):
+                    scores[file_id] = sim
+            exhausted = len(thumbnail_rows) < asked and len(frames) < asked
+        else:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    sql_text(
+                        "SELECT embedding_id, distance FROM vec_clip "
+                        "WHERE vector MATCH :vec "
+                        "ORDER BY distance "
+                        "LIMIT :limit"
+                    ),
+                    {
+                        "vec": query_vector.astype(np.float32).tobytes(),
+                        "limit": asked,
+                    },
+                ).fetchall()
 
-        if not rows:
-            return []
+            if not rows:
+                return []
 
-        distances = {row[0]: float(row[1]) for row in rows}
-        file_ids = _in_drive_file_ids(list(distances), source_file_id, drive)
+            distances = {row[0]: float(row[1]) for row in rows}
+            file_ids = _in_drive_file_ids(list(distances), source_file_id, drive)
 
-        scores = {}
-        for embedding_id, file_id in file_ids.items():
-            # Convert L2 distance on normalized vectors to cosine similarity:
-            # for unit vectors, ||a-b||² = 2 - 2·cos(a,b), so cos = 1 - d²/2.
-            sim = 1.0 - (distances[embedding_id] ** 2) / 2.0
-            # Keep the best score we've seen for each file.
-            if sim > scores.get(file_id, -1.0):
-                scores[file_id] = sim
+            scores = {}
+            for embedding_id, file_id in file_ids.items():
+                # Convert L2 distance on normalized vectors to cosine similarity:
+                # for unit vectors, ||a-b||² = 2 - 2·cos(a,b), so cos = 1 - d²/2.
+                sim = 1.0 - (distances[embedding_id] ** 2) / 2.0
+                # Keep the best score we've seen for each file.
+                if sim > scores.get(file_id, -1.0):
+                    scores[file_id] = sim
+            exhausted = len(rows) < asked
 
-        if len(scores) >= k or asked >= _FETCH_MAX or len(rows) < asked:
+        if len(scores) >= k or asked >= _FETCH_MAX or exhausted:
             # Enough in-drive neighbors, or the index has nothing further
             # to give.
             break

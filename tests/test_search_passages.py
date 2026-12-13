@@ -26,6 +26,7 @@ from tests.search_endpoint_db import (  # noqa: F401
     search_index,
 )
 from tests.vec_partition_db import at_distance, unit
+from tests.clip_frame_db import set_unmoved
 
 EPUB_MIME = "application/epub+zip"
 LOFT_MIME = "application/vnd.litloft.loft+json"
@@ -120,6 +121,11 @@ LOOSE_SEARCH = dict(
     min_score_clip=0.0,
     min_score_clip_thumbnail=0.0,
 )
+
+
+@pytest.fixture(autouse=True)
+def _unmoved(search_index):  # noqa: F811
+    set_unmoved(search_index)
 
 
 @pytest.fixture()
