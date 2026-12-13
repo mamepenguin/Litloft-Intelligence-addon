@@ -20,6 +20,7 @@ import app.vec_partition as vec_partition
 from tests.frame_text_split_db import marker, set_mixed, set_split
 from tests.vec_partition_db import search_index, start  # noqa: F401
 from tests.vec_text_slots import (
+    allocated,
     chunk_size,
     dead,
     dead_by_partition,
@@ -320,3 +321,24 @@ def test_spec_addon_211_failure_a_process_killed_mid_rewrite_leaves_vec_text_and
     start()
 
     _assert_compacted(search_index, expected)
+
+
+@pytest.mark.parametrize("margin, rewrites", [(1e-9, False), (0.0, True)], ids=["under", "at"])
+def test_spec_addon_211_i7_dead_slots_under_a_tenth_of_the_table_are_left_alone(
+    search_index, monkeypatch, caplog, margin, rewrites,
+):
+    seed_real_rows(search_index)
+    share = dead(search_index) / allocated(search_index)
+    monkeypatch.setattr(vec_partition, "_COMPACT_MIN_DEAD_SLOTS", 1)
+    monkeypatch.setattr(vec_partition, "_COMPACT_DEAD_SLOT_SHARE", share + margin)
+    before = layout(search_index)
+
+    caplog.set_level(logging.DEBUG)
+    start()
+
+    lines = _compact_lines(caplog)
+    if rewrites:
+        assert lines and lines[0].startswith("vec text compact: start"), lines
+    else:
+        assert lines == [], lines
+        assert layout(search_index) == before

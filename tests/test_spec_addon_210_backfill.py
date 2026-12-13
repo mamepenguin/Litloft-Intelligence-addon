@@ -379,6 +379,24 @@ async def test_spec_addon_210_i5_a_file_a_build_reached_first_is_not_written(wor
     world.assert_windows("vidB", before["vidB"])
 
 
+
+async def test_spec_addon_210_i13_a_candidate_a_build_reached_first_is_counted_in_neither(
+    world, caplog,
+):
+    world.video("vidA")
+    world.video("vidB")
+
+    def build_got_there_first(texts):
+        if any(" A" in t for t in texts):
+            world.set_rule("vidA", 2)
+
+    world.embedder.on_call = build_got_there_first
+    caplog.set_level(logging.DEBUG)
+    await _run_pass()
+
+    assert _lines(caplog)[-1] == f"{PREFIX}: done files=1 failed=0", _lines(caplog)
+
+
 async def test_spec_addon_210_i6_collecting_candidates_that_raises_is_logged_and_the_next_start_retries(
     world, caplog,
 ):
