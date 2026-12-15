@@ -73,6 +73,9 @@ def seeded(search_index, monkeypatch):  # noqa: F811
                   row_drive=row_drive)
     t.row("stale_doc", "text_content", at_distance(dim, 0.21, 900), row_drive=OTHER,
           emb_id=_doc_id("stale_doc", 0), chunk_index=0)
+    for i, row_drive in enumerate((FILE_DRIVE, NULL, OTHER)):
+        t.row("askdoc", "text_content", at_distance(dim, 0.05 + 0.01 * i, 1500 + i),
+              emb_id=_doc_id("askdoc", i), chunk_index=i, row_drive=row_drive)
     with database.get_search_db() as s:
         s.add_all([
             TranscriptChunk(
@@ -137,12 +140,12 @@ def test_spec_addon_212_i10_asks_per_file_document_read_is_the_same_in_both_stat
     def read():
         return {
             file_id: sorted(_fetch_document_chunks_by_vector(file_id, unit(dim, 0), 3))
-            for file_id in (f"{HOME}_doc0", f"{OTHER}_doc2", "stale_doc")
+            for file_id in ("askdoc", f"{HOME}_doc0", f"{OTHER}_doc2", "stale_doc")
         }
 
     keyed, unkeyed = _both_states(seeded, read)
 
-    assert any(keyed.values())
+    assert keyed["askdoc"] == [0, 1, 2]
     assert keyed == unkeyed
 
 

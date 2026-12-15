@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 from sqlalchemy import event, text
@@ -49,9 +50,10 @@ from tests.vec_partition_db import (  # noqa: F401
     search_index,
     start,
 )
-from tests.vec_text_slots import pad_to_dead
+from tests.vec_text_slots import dead
 
 REBUILD = "text drive rebuild"
+ADDON_ROOT = Path(__file__).resolve().parents[1]
 UNTOUCHED_TABLES = ("embeddings", "indexed_files", "index_meta")
 
 _Usage = collections.namedtuple("_Usage", "total used free")
@@ -128,6 +130,17 @@ def _snapshot(index) -> dict[str, list]:
             )
     out["vec_clip"] = sorted(index.keyed("vec_clip").items())
     return out
+
+
+def _pad_past(index, target: int) -> None:
+    """Orphan rows, each in a partition of its own, until ``vec_text`` has at least
+    ``target`` dead slots."""
+    dim = index.dim("vec_text")
+    n = 0
+    while dead(index) < target:
+        index.put_vector("vec_text", f"orphan_{n:05d}", random_vector(dim, 7000 + n),
+                         partition=f"pad{n:03d}")
+        n += 1
 
 
 class _VecTextWrites:
@@ -452,7 +465,7 @@ def test_spec_addon_212_i7_a_process_killed_after_the_drop_leaves_vec_text_as_it
         import sqlite3
         import sys
         from pathlib import Path
-        sys.path.insert(0, "/app")
+        sys.path.insert(0, {str(ADDON_ROOT)!r})
         import tests.conftest
         from sqlalchemy import event
         from sqlalchemy.engine import Engine
@@ -483,7 +496,7 @@ def test_spec_addon_212_i7_a_process_killed_after_the_drop_leaves_vec_text_as_it
         database.init_search_db()
     """)
     proc = subprocess.run(
-        [sys.executable, "-c", script], cwd="/app", capture_output=True, text=True,
+        [sys.executable, "-c", script], cwd=ADDON_ROOT, capture_output=True, text=True,
         timeout=300,
     )
 
@@ -566,7 +579,7 @@ def test_spec_addon_212_i4_a_compaction_of_a_keyed_vec_text_stays_keyed_and_heal
               drive=(HOME, OTHER)[i % 2], chunk_index=i, **kwargs)
     expected = t.expected()
     t.commit()
-    pad_to_dead(search_index, 100_000)
+    _pad_past(search_index, 100_000)
     search_index.engine.dispose()
 
     caplog.set_level(logging.INFO)
@@ -575,6 +588,27 @@ def test_spec_addon_212_i4_a_compaction_of_a_keyed_vec_text_stays_keyed_and_heal
     assert any(r.getMessage().startswith("vec text compact: done") for r in caplog.records)
     assert is_keyed(search_index), search_index.create_sql("vec_text")
     assert rows(search_index) == expected
+
+
+def test_spec_addon_212_i4_a_compaction_of_an_unkeyed_vec_text_keys_it_and_no_drive_rebuild_runs(
+    search_index, caplog,
+):
+    unkey(search_index)
+    t = Texts(search_index)
+    for i in range(20):
+        t.row(f"d{i // 4}", "text_content", random_vector(t.dim, 100 + i),
+              drive=(HOME, OTHER)[i % 2], chunk_index=i)
+    expected = t.expected()
+    t.commit()
+    _pad_past(search_index, 100_000)
+    search_index.engine.dispose()
+
+    caplog.set_level(logging.INFO)
+    start()
+
+    assert any(r.getMessage().startswith("vec text compact: done") for r in caplog.records)
+    assert rows(search_index) == expected
+    assert _lines(caplog) == []
 
 
 def test_spec_addon_212_revised_022_i2_a_partition_migration_of_vec_clip_alone_leaves_keyed_vec_text_rows(

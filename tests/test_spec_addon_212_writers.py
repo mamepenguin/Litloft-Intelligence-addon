@@ -29,6 +29,8 @@ from app.workers import whisper as whisper_worker
 from app.workers.transcription import ProviderCapabilities
 from app.workers.transcription.base import TranscriptionSegment, WordToken
 from tests.search_endpoint_db import patch_everywhere, search_index  # noqa: F401
+from tests.ocr_fixtures import pillow_real  # noqa: F401
+from tests.youtube_frame_doubles import needs_ffmpeg, youtube  # noqa: F401
 from tests.text_drive_db import (
     HOME,
     NULL,
@@ -234,6 +236,43 @@ def test_spec_addon_212_i5_a_writer_stores_the_file_drive_keyed_and_todays_row_u
     embedders.assert_partition_matches_type("unkeyed_file")
 
 
+@pytest.fixture(scope="module")
+def gradient(tmp_path_factory):
+    from tests.test_spec_addon_111_frame_scan_task import _encode
+
+    return _encode(tmp_path_factory.mktemp("text-drive-frame-text") / "switches.mp4")
+
+
+@pytest.fixture()
+def world(search_index, youtube, monkeypatch, tmp_path, make_settings):  # noqa: F811
+    from tests.loft_media_world import LoftWorld
+
+    return LoftWorld(search_index, youtube, monkeypatch, tmp_path, make_settings)
+
+
+@needs_ffmpeg
+@pytest.mark.usefixtures("pillow_real")
+def test_spec_addon_212_i5_the_frame_text_builder_writes_frame_text_rows_in_the_files_drive(
+    world, gradient,
+):
+    from app.workers import frame_ocr
+
+    hand_key(world.index)
+    world.configure(frame_ocr="on_index")
+    world.add_native("native000001", gradient, frame_scan_indexed=True,
+                     frame_ocr_read=False, frame_ocr_indexed=False)
+
+    assert frame_ocr.index_frame_ocr("native000001") is True
+
+    ids = {
+        e for e, t, table in world.index.embeddings("native000001")
+        if table == "vec_text" and t == "text_content"
+    }
+    assert ids, "the read wrote no text_content vector"
+    got = rows(world.index)
+    assert {got[i][:2] for i in ids} == {("frame_text", _file_drive(world.index, "native000001"))}
+
+
 # ---------------------------------------------------------------------------
 # Item 8 / I9 / revised SPEC-ADDON-022 I9: the repair keys NULL-drive rows
 # ---------------------------------------------------------------------------
@@ -292,6 +331,21 @@ def test_spec_addon_212_item_8_the_repair_keys_null_drive_and_null_type_rows_in_
             )
         ]
     assert null_drive in found
+
+
+def test_spec_addon_212_item_8_a_row_with_neither_type_nor_drive_gains_both(
+    search_index,  # noqa: F811
+):
+    hand_key(search_index)
+    dim = search_index.dim("vec_text")
+    vec = random_vector(dim, 1)
+    search_index.add_file("vh", drive=OTHER, mime_type="video/mp4")
+    search_index.add_embedding("both_null", "vh", "text_content", "vec_text")
+    search_index.put_vector("vec_text", "both_null", vec)
+
+    _repair()
+
+    assert rows(search_index)["both_null"] == ("frame_text", OTHER, vec.tobytes())
 
 
 def test_spec_addon_212_item_8_a_null_drive_row_without_a_file_is_left_and_logs_nothing(
