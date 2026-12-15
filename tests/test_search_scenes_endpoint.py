@@ -191,7 +191,7 @@ class TestCandidates:
             emb = f"whisper_mine_{i}"
             seed.index.add_embedding(emb, "mine", "whisper", "vec_text")
             seed.index.put_vector("vec_text", emb, at_distance(dim, 0.05, 200 + i),
-                                  partition="whisper")
+                                  partition="whisper", drive=DRIVE)
 
         body = _ok(api(PATH, {"q": "cat", "limit": 3}))
 
@@ -215,7 +215,7 @@ class TestCandidates:
         impostor = f"vvs_{scene_id}_bbbbbbbb"
         seed.index.add_embedding(impostor, "vid-a", "whisper", "vec_text")
         seed.index.put_vector("vec_text", impostor, at_distance(dim, 0.1, 300),
-                              partition="whisper")
+                              partition="whisper", drive=DRIVE)
 
         body = _ok(api(PATH, {"q": "cat"}))
 

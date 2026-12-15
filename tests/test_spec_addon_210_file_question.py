@@ -41,6 +41,7 @@ def _window(db, emb_id: str, chunk: int, start: float, cos: float) -> None:
         ))
     db.db.index.put_vector(
         "vec_text", emb_id, toward(db.db.dim, cos), partition="frame_text",
+        drive=DRIVE,
     )
 
 

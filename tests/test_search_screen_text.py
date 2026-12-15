@@ -60,7 +60,7 @@ def _vector(
         ))
     index.put_vector(
         table, emb_id, at_distance(index.dim(table), _distance(score), axis),
-        partition=etype,
+        partition=etype, drive=DRIVE,
     )
 
 

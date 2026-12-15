@@ -89,7 +89,7 @@ def test_spec_addon_022_repair_with_nothing_to_repair_changes_nothing_and_logs_n
     search_index.add_file("vid1")
     vec = random_vector(dim, 1)
     search_index.add_embedding("t0", "vid1", "whisper", "vec_text")
-    search_index.put_vector("vec_text", "t0", vec, partition="whisper")
+    search_index.put_vector("vec_text", "t0", vec, partition="whisper", drive="home")
 
     caplog.set_level(logging.INFO)
     _repair()

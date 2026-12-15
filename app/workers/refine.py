@@ -34,7 +34,7 @@ from sqlalchemy import text as sql_text
 import app.config as config
 from app import extraction
 from app.addon_events import post_addon_event
-from app.vec_partition import insert_vector_sql
+from app.vec_partition import insert_vector_sql, is_text_drive_keyed
 from app.database import get_search_db, get_search_db_read, upsert_fts_transcripts
 from app.idf_backfill import mark_idf_terms_stale
 from app.llm_routing import Resolved
@@ -615,7 +615,9 @@ async def recompute_chunk_embeddings(chunk_ids: list[int]) -> None:
                 session.flush()
                 try:
                     session.execute(
-                        sql_text(insert_vector_sql("vec_text")),
+                        sql_text(insert_vector_sql(
+                            "vec_text", drive_key=is_text_drive_keyed(session),
+                        )),
                         {"id": embedding_id, "type": "whisper", "vec": vec.tobytes()},
                     )
                 except Exception as e:

@@ -33,7 +33,7 @@ from sqlalchemy.exc import OperationalError
 import app.config as config
 from app import llm_routing
 from app.addon_events import post_addon_event
-from app.vec_partition import insert_vector_sql
+from app.vec_partition import insert_vector_sql, is_text_drive_keyed
 from app.config import is_video_visual_index_available, settings
 from app.database import get_search_db, get_search_db_read
 from app.frame_cache import ensure_frame_cached, frame_cache_path
@@ -340,7 +340,9 @@ def _embed_scene(
         session.flush()
         try:
             session.execute(
-                sql_text(insert_vector_sql("vec_text")),
+                sql_text(insert_vector_sql(
+                    "vec_text", drive_key=is_text_drive_keyed(session),
+                )),
                 {"id": embedding_id, "type": "video_visual_scene", "vec": vec.tobytes()},
             )
         except Exception as e:

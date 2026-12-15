@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
-from app.vec_partition import insert_vector_sql
+from app.vec_partition import insert_vector_sql, is_text_drive_keyed
 from app.config import settings
 from app.addon_events import post_addon_event_sync
 from app.database import (
@@ -234,7 +234,9 @@ def _store_embedding(
     table = validate_vector_table(vector_table)
     vec_bytes = vector.tobytes()
     session.execute(
-        sql_text(insert_vector_sql(table)),
+        sql_text(insert_vector_sql(
+            table, drive_key=table == "vec_text" and is_text_drive_keyed(session),
+        )),
         {
             "id": embedding_id,
             "type": embedding_type if partition is None else partition,

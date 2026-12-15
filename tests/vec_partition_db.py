@@ -184,10 +184,14 @@ class SearchIndex:
             ])
         with self.engine.begin() as conn:
             for table in {r[5] for r in rows}:
-                if table == "vec_clip":
+                has_drive = "drive" in {
+                    row[1] for row in conn.execute(text(f"PRAGMA table_info({table})"))
+                }
+                if has_drive:
                     conn.execute(
                         text(
-                            "INSERT INTO vec_clip(embedding_id, embedding_type, drive, vector) "
+                            f"INSERT INTO {table}"
+                            "(embedding_id, embedding_type, drive, vector) "
                             "VALUES (:i, :t, :d, :v)"
                         ),
                         [

@@ -99,7 +99,10 @@ def pad_to_dead(index, target: int, *, seed: int = 7000) -> list[str]:
     n = 0
     while dead(index) < target:
         emb = f"orphan_{n:05d}"
-        put_orphan(index, emb, random_vector(dim, seed + n), partition=f"{PAD_PREFIX}{n:03d}")
+        index.put_vector(
+            "vec_text", emb, random_vector(dim, seed + n),
+            partition=f"{PAD_PREFIX}{n:03d}", drive="family",
+        )
         orphans.append(emb)
         n += 1
     size = chunk_size(index)
@@ -109,7 +112,7 @@ def pad_to_dead(index, target: int, *, seed: int = 7000) -> list[str]:
         pad = f"{PAD_PREFIX}{i // (size - 1):03d}"
         emb = f"orphan_fill_{i:06d}"
         params.append({
-            "i": emb, "t": pad,
+            "i": emb, "t": pad, "d": "family",
             "v": random_vector(dim, seed + 50_000 + i).tobytes(),
         })
         orphans.append(emb)
@@ -117,8 +120,8 @@ def pad_to_dead(index, target: int, *, seed: int = 7000) -> list[str]:
         with index.engine.begin() as conn:
             conn.execute(
                 text(
-                    "INSERT INTO vec_text(embedding_id, embedding_type, vector) "
-                    "VALUES (:i, :t, :v)"
+                    "INSERT INTO vec_text(embedding_id, embedding_type, drive, vector) "
+                    "VALUES (:i, :t, :d, :v)"
                 ),
                 params,
             )

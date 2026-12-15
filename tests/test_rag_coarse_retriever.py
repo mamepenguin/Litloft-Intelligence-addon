@@ -147,8 +147,11 @@ class TestCoarseRetrieve:
         # over_fetch is max(top_k * 50, 500) to defend against sqlite-vec's
         # global top-K behaviour drowning out target-drive metadata rows
         # with closer non-metadata / wrong-drive vectors.
-        first_call = engine_conn.execute.call_args_list[0]
-        params = first_call.args[1] if len(first_call.args) > 1 else first_call.kwargs
+        knn_call = next(
+            call for call in engine_conn.execute.call_args_list
+            if "over_fetch" in call.args[1]
+        )
+        params = knn_call.args[1]
         assert params["drive"] == "MyDrive"
         assert params["over_fetch"] == max(7 * 50, 500)
 

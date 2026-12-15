@@ -12,6 +12,7 @@ import json
 from dataclasses import replace
 
 import numpy as np
+from sqlalchemy import text
 
 import app.database as database
 from app.config import FeaturesConfig, LLMConfig, RagConfig
@@ -126,8 +127,14 @@ class SearchDB:
                 id=embedding_id, file_id=file_id, embedding_type=embedding_type,
                 vector_table="vec_text", content_preview="x", **columns,
             ))
+        with self.index.engine.connect() as conn:
+            drive = conn.execute(
+                text("SELECT drive FROM indexed_files WHERE file_id = :f"),
+                {"f": file_id},
+            ).scalar()
         self.index.put_vector(
             "vec_text", embedding_id, toward(self.dim, cos), partition=embedding_type,
+            drive=drive,
         )
 
 
