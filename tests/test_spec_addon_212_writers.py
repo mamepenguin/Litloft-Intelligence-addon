@@ -333,6 +333,26 @@ def test_spec_addon_212_item_8_the_repair_keys_null_drive_and_null_type_rows_in_
     assert null_drive in found
 
 
+@pytest.mark.parametrize("stored,etype,mime", [
+    ("frame_text", "text_content", None),
+    ("text_content", "text_content", VIDEO),
+])
+def test_spec_addon_212_i9_the_repair_keeps_a_null_drive_rows_stored_partition(
+    search_index, stored, etype, mime,  # noqa: F811
+):
+    hand_key(search_index)
+    t = Texts(search_index)
+    vec = random_vector(t.dim, 7)
+    kw = {} if mime is None else {"mime": mime}
+    row = t.row("fp", etype, vec, drive=OTHER, row_drive=NULL, partition=stored, **kw)
+    t.commit()
+    assert rows(search_index)[row] == (stored, None, vec.tobytes())
+
+    _repair()
+
+    assert rows(search_index)[row] == (stored, OTHER, vec.tobytes())
+
+
 def test_spec_addon_212_item_8_a_row_with_neither_type_nor_drive_gains_both(
     search_index,  # noqa: F811
 ):

@@ -1180,6 +1180,14 @@ def _copy_frames_into_chunked(conn: sqlite3.Connection, dim: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _stored_partition(conn: Connection, table: str, embedding_id: str) -> str | None:
+    # One id per statement: an IN over two or more ids scans the whole vec0 table.
+    return conn.execute(
+        text(f"SELECT embedding_type FROM {table} WHERE embedding_id = :id"),
+        {"id": embedding_id},
+    ).scalar()
+
+
 def repair_unkeyed_rows(engine: Engine) -> dict[str, int]:
     """Give every NULL-partition vec row its embedding's type, or drop it.
 
@@ -1235,7 +1243,9 @@ def repair_unkeyed_rows(engine: Engine) -> dict[str, int]:
                         )
                         dropped += 1
                     elif rekey_vector(
-                        conn, table, embedding_id, derived_partition(*found),
+                        conn, table, embedding_id,
+                        _stored_partition(conn, table, embedding_id)
+                        or derived_partition(*found),
                     ):
                         rekeyed += 1
 
