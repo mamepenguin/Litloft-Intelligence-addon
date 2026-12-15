@@ -386,19 +386,19 @@ def search(
         )
         _f_kw = _pool.submit(
             _keyword_search, query, candidates,
-            file_id_constraint=file_id_constraint,
+            file_id_constraint=file_id_constraint, drive=drive,
         )
         _f_tr = _pool.submit(
             _keyword_search_transcripts, query, candidates,
-            file_id_constraint=file_id_constraint,
+            file_id_constraint=file_id_constraint, drive=drive,
         )
         _f_tc = _pool.submit(
             _keyword_search_text_content, query, candidates,
-            file_id_constraint=file_id_constraint,
+            file_id_constraint=file_id_constraint, drive=drive,
         )
         _f_rk = _pool.submit(
             _keyword_search_retrieval_keywords, query, candidates,
-            file_id_constraint=file_id_constraint,
+            file_id_constraint=file_id_constraint, drive=drive,
         )
 
         text_matches = _f_text.result()
@@ -1649,7 +1649,8 @@ class _RetrievalKeywordMatch:
 
 
 def _keyword_search_transcripts(
-    query: str, limit: int, *, file_id_constraint: list[str] | None = None
+    query: str, limit: int, *, file_id_constraint: list[str] | None = None,
+    drive: str | None = None,
 ) -> list[_TranscriptKeywordMatch]:
     """Search transcript chunks using FTS5 trigram index.
 
@@ -1677,17 +1678,38 @@ def _keyword_search_transcripts(
         params["scope"] = json.dumps(file_id_constraint)
 
     with engine.connect() as conn:
-        rows = conn.execute(
-            sql_text(
-                "SELECT file_id, chunk_index, text, -rank AS relevance "
-                "FROM fts_transcripts "
-                "WHERE fts_transcripts MATCH :query"
-                + scope_sql
-                + " ORDER BY rank "
-                "LIMIT :limit"
-            ),
-            params,
-        ).fetchall()
+        if drive is not None:
+            drive_scope_sql = ""
+            if file_id_constraint is not None:
+                drive_scope_sql = (
+                    " AND f.file_id IN (SELECT value FROM json_each(:scope))"
+                )
+            params["drive"] = drive
+            rows = conn.execute(
+                sql_text(
+                    "SELECT f.file_id, f.chunk_index, f.text, -f.rank AS relevance "
+                    "FROM fts_transcripts f "
+                    "CROSS JOIN indexed_files i ON i.file_id = f.file_id "
+                    "WHERE fts_transcripts MATCH :query "
+                    "AND i.drive = :drive AND i.active = 1"
+                    + drive_scope_sql
+                    + " ORDER BY f.rank "
+                    "LIMIT :limit"
+                ),
+                params,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                sql_text(
+                    "SELECT file_id, chunk_index, text, -rank AS relevance "
+                    "FROM fts_transcripts "
+                    "WHERE fts_transcripts MATCH :query"
+                    + scope_sql
+                    + " ORDER BY rank "
+                    "LIMIT :limit"
+                ),
+                params,
+            ).fetchall()
 
     if not rows:
         return []
@@ -1813,7 +1835,8 @@ def _build_fts_query(query: str) -> str:
 
 
 def _keyword_search(
-    query: str, limit: int, *, file_id_constraint: list[str] | None = None
+    query: str, limit: int, *, file_id_constraint: list[str] | None = None,
+    drive: str | None = None,
 ) -> list[_KeywordMatch]:
     """Search indexed files using FTS5 trigram index.
 
@@ -1843,17 +1866,38 @@ def _keyword_search(
 
     with engine.connect() as conn:
         # FTS5 rank is negative (more negative = more relevant)
-        rows = conn.execute(
-            sql_text(
-                "SELECT f.file_id, -f.rank AS relevance "
-                "FROM fts_files f "
-                "WHERE fts_files MATCH :query"
-                + scope_sql
-                + " ORDER BY f.rank "
-                "LIMIT :limit"
-            ),
-            params,
-        ).fetchall()
+        if drive is not None:
+            drive_scope_sql = ""
+            if file_id_constraint is not None:
+                drive_scope_sql = (
+                    " AND f.file_id IN (SELECT value FROM json_each(:scope))"
+                )
+            params["drive"] = drive
+            rows = conn.execute(
+                sql_text(
+                    "SELECT f.file_id, -f.rank AS relevance "
+                    "FROM fts_files f "
+                    "CROSS JOIN indexed_files i ON i.file_id = f.file_id "
+                    "WHERE fts_files MATCH :query "
+                    "AND i.drive = :drive AND i.active = 1"
+                    + drive_scope_sql
+                    + " ORDER BY f.rank "
+                    "LIMIT :limit"
+                ),
+                params,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                sql_text(
+                    "SELECT f.file_id, -f.rank AS relevance "
+                    "FROM fts_files f "
+                    "WHERE fts_files MATCH :query"
+                    + scope_sql
+                    + " ORDER BY f.rank "
+                    "LIMIT :limit"
+                ),
+                params,
+            ).fetchall()
 
     if not rows:
         return []
@@ -1887,7 +1931,8 @@ def _keyword_search(
 
 
 def _keyword_search_retrieval_keywords(
-    query: str, limit: int, *, file_id_constraint: list[str] | None = None
+    query: str, limit: int, *, file_id_constraint: list[str] | None = None,
+    drive: str | None = None,
 ) -> list[_RetrievalKeywordMatch]:
     """Search SIRA-style LLM-expanded retrieval keywords (fts_retrieval_keywords).
 
@@ -1930,18 +1975,43 @@ def _keyword_search_retrieval_keywords(
         # _create_vec_tables has run would 500 here; treat the table
         # missing as "no expansions yet" instead.
         try:
-            rows = conn.execute(
-                sql_text(
-                    "SELECT file_id, keywords, -rank AS relevance "
-                    "FROM fts_retrieval_keywords "
-                    "WHERE fts_retrieval_keywords MATCH :query"
-                    + scope_sql
-                    + " ORDER BY rank "
-                    "LIMIT :limit"
-                ),
-                params,
-            ).fetchall()
-        except Exception:
+            if drive is not None:
+                drive_scope_sql = ""
+                if file_id_constraint is not None:
+                    drive_scope_sql = (
+                        " AND f.file_id IN (SELECT value FROM json_each(:scope))"
+                    )
+                params["drive"] = drive
+                rows = conn.execute(
+                    sql_text(
+                        "SELECT f.file_id, f.keywords, -f.rank AS relevance "
+                        "FROM fts_retrieval_keywords f "
+                        "CROSS JOIN indexed_files i ON i.file_id = f.file_id "
+                        "WHERE fts_retrieval_keywords MATCH :query "
+                        "AND i.drive = :drive AND i.active = 1"
+                        + drive_scope_sql
+                        + " ORDER BY f.rank "
+                        "LIMIT :limit"
+                    ),
+                    params,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    sql_text(
+                        "SELECT file_id, keywords, -rank AS relevance "
+                        "FROM fts_retrieval_keywords "
+                        "WHERE fts_retrieval_keywords MATCH :query"
+                        + scope_sql
+                        + " ORDER BY rank "
+                        "LIMIT :limit"
+                    ),
+                    params,
+                ).fetchall()
+        except Exception as exc:
+            # SQLite errors quote the query text; log only the exception type.
+            logger.warning(
+                "retrieval keywords search failed: %s", type(exc).__name__
+            )
             return []
 
     if not rows:
@@ -1978,7 +2048,8 @@ def _keyword_search_retrieval_keywords(
 
 
 def _keyword_search_text_content(
-    query: str, limit: int, *, file_id_constraint: list[str] | None = None
+    query: str, limit: int, *, file_id_constraint: list[str] | None = None,
+    drive: str | None = None,
 ) -> list[_TextContentKeywordMatch]:
     """Search text content chunks using FTS5 trigram index.
 
@@ -2006,17 +2077,39 @@ def _keyword_search_text_content(
         params["scope"] = json.dumps(file_id_constraint)
 
     with engine.connect() as conn:
-        rows = conn.execute(
-            sql_text(
-                "SELECT file_id, chunk_index, page, text, -rank AS relevance "
-                "FROM fts_text_content "
-                "WHERE fts_text_content MATCH :query"
-                + scope_sql
-                + " ORDER BY rank "
-                "LIMIT :limit"
-            ),
-            params,
-        ).fetchall()
+        if drive is not None:
+            drive_scope_sql = ""
+            if file_id_constraint is not None:
+                drive_scope_sql = (
+                    " AND f.file_id IN (SELECT value FROM json_each(:scope))"
+                )
+            params["drive"] = drive
+            rows = conn.execute(
+                sql_text(
+                    "SELECT f.file_id, f.chunk_index, f.page, f.text, "
+                    "-f.rank AS relevance "
+                    "FROM fts_text_content f "
+                    "CROSS JOIN indexed_files i ON i.file_id = f.file_id "
+                    "WHERE fts_text_content MATCH :query "
+                    "AND i.drive = :drive AND i.active = 1"
+                    + drive_scope_sql
+                    + " ORDER BY f.rank "
+                    "LIMIT :limit"
+                ),
+                params,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                sql_text(
+                    "SELECT file_id, chunk_index, page, text, -rank AS relevance "
+                    "FROM fts_text_content "
+                    "WHERE fts_text_content MATCH :query"
+                    + scope_sql
+                    + " ORDER BY rank "
+                    "LIMIT :limit"
+                ),
+                params,
+            ).fetchall()
 
     if not rows:
         return []
@@ -3901,9 +3994,9 @@ def execute_search_compare(
         if clip_vector is not None
         else []
     )
-    keyword_matches = _keyword_search(query, candidates)
-    transcript_kw_matches = _keyword_search_transcripts(query, candidates)
-    text_content_kw_matches = _keyword_search_text_content(query, candidates)
+    keyword_matches = _keyword_search(query, candidates, drive=drive)
+    transcript_kw_matches = _keyword_search_transcripts(query, candidates, drive=drive)
+    text_content_kw_matches = _keyword_search_text_content(query, candidates, drive=drive)
 
     source_counts = SourceCounts(
         text_vector=len(text_matches),
