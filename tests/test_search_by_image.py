@@ -160,22 +160,18 @@ class World:
                 {
                     "i": e, "t": t,
                     "v": at_distance(dim, _distance(score), n + 1).astype(np.float32).tobytes(),
-                    **({"d": self._files[file_of[e]]["drive"]} if table == "vec_clip" else {}),
+                    "d": self._files[file_of[e]]["drive"],
                 }
                 for n, (tb, e, t, score) in enumerate(self._vectors) if tb == table
             ]
             if rows:
-                columns = (
-                    "embedding_id, embedding_type, drive, vector"
-                    if table == "vec_clip"
-                    else "embedding_id, embedding_type, vector"
-                )
-                values = (
-                    ":i, :t, :d, :v" if table == "vec_clip" else ":i, :t, :v"
-                )
                 with self.index.engine.begin() as conn:
                     conn.execute(
-                        text(f"INSERT INTO {table}({columns}) VALUES ({values})"),
+                        text(
+                            f"INSERT INTO {table}"
+                            "(embedding_id, embedding_type, drive, vector) "
+                            "VALUES (:i, :t, :d, :v)"
+                        ),
                         rows,
                     )
         self._files.clear()

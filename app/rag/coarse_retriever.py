@@ -20,6 +20,7 @@ from app.database import get_search_db_read, get_search_engine
 from app.embedding_lookup import embeddings_by_id, files_by_id
 from app.models import Embedding, IndexedFile
 from app.search import _l2_to_cosine_similarity, _scoped_vector_rows
+from app.vec_partition import is_text_drive_keyed
 from app.workers.embedder import embed_query
 
 
@@ -75,8 +76,8 @@ async def coarse_retrieve(
     query_vector = await asyncio.to_thread(embed_query, query)
     vec_bytes = query_vector.tobytes()
 
-    # The KNN reads only the ``metadata`` partition but spans every drive,
-    # so other drives' summaries can fill a ``LIMIT :top_k`` before the
+    # The unkeyed KNN reads only the ``metadata`` partition but spans every
+    # drive, so other drives' summaries can fill a ``LIMIT :top_k`` before the
     # drive filter runs. Over-fetch so the filter has a generous pool.
     over_fetch = max(top_k * 50, 500)
     scope = None if file_id_constraint is None else list(file_id_constraint)
@@ -85,6 +86,7 @@ async def coarse_retrieve(
         engine = get_search_engine()
         if scope is None:
             with engine.connect() as conn:
+                drive_filter = "  AND drive = :drive " if is_text_drive_keyed(conn) else ""
                 # sqlite-vec rejects ``ORDER BY ... LIMIT`` on the outer SELECT
                 # when JOINs sit between the MATCH and the LIMIT — the LIMIT
                 # cannot be pushed into the vec0 KNN scan, and vec0 fails with
@@ -99,6 +101,7 @@ async def coarse_retrieve(
                         "  FROM vec_text "
                         "  WHERE vector MATCH :vec AND k = :over_fetch "
                         "  AND embedding_type = 'metadata' "
+                        + drive_filter +
                         "  ORDER BY distance"
                         ") "
                         "SELECT i.file_id, knn.distance "

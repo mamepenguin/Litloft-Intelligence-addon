@@ -377,6 +377,7 @@ def test_spec_addon_047_i5_unfiltered_search_never_resolves_a_filter(
         search_index.put_vector(
             "vec_text", f"e_{file_id}",
             at_distance(dim, _distance(score), axis), partition="text_content",
+            drive=DRIVE,
         )
     core.file_ids = ["far"]
 

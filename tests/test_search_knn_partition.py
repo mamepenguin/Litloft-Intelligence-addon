@@ -401,7 +401,10 @@ def _row(index, table, emb_id, etype, d, axis, *, keyed=True, mime="video/mp4"):
     index.add_embedding(emb_id, file_id, etype, table)
     vector = at_distance(index.dim(table), d, axis)
     if keyed:
-        index.put_vector(table, emb_id, vector, partition=etype)
+        index.put_vector(
+            table, emb_id, vector, partition=etype,
+            drive=HOME if table == "vec_text" else "omit",
+        )
     else:
         index.put_vector(table, emb_id, vector)
 
@@ -562,8 +565,8 @@ async def test_spec_addon_026_coarse_shortlist_reaches_exactly_the_over_fetch_ne
     index = coarse_query
     top_k = 5
     k = _over_fetch(top_k)
-    _rows(index, "vec_text", "metadata", _spread(k - 1, 0.10, 0.25), "x", drive=OTHER,
-          axis0=100)
+    _rows(index, "vec_text", "metadata", _spread(k - 1, 0.10, 0.25), "x", drive=HOME,
+          active=False, axis0=100)
     _rows(index, "vec_text", "metadata", [0.30], "h", axis0=10)
     _rows(index, "vec_text", "metadata", [0.32], "j", axis0=20)
     _whisper_rows_nearer_than_everything(index, k + 100)

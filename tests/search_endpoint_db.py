@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, text
 
 import app.database as database
 from app.config import FeaturesConfig, LLMConfig
@@ -128,7 +128,14 @@ class Seed:
         emb_id = f"vvs_{scene_id}_{suffix}"
         self.index.add_embedding(emb_id, file_id, embedding_type, "vec_text")
         if vector is not None:
-            self.index.put_vector("vec_text", emb_id, vector, partition=embedding_type)
+            with self.index.engine.connect() as conn:
+                drive = conn.execute(
+                    text("SELECT drive FROM indexed_files WHERE file_id = :f"),
+                    {"f": file_id},
+                ).scalar()
+            self.index.put_vector(
+                "vec_text", emb_id, vector, partition=embedding_type, drive=drive,
+            )
         return emb_id
 
 

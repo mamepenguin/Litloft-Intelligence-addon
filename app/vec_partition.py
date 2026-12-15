@@ -335,19 +335,38 @@ def is_partitioned(conn: Connection, table: str) -> bool:
     return row is not None and _PARTITION_RE.search(row[0] or "") is not None
 
 
+def _drive_keyed(conn, table: str) -> bool:
+    row = conn.execute(
+        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :n"),
+        {"n": table},
+    ).fetchone()
+    return row is not None and _DRIVE_RE.search(row[0] or "") is not None
+
+
 def is_clip_drive_keyed(conn) -> bool:
     """Whether ``vec_clip`` carries the ``drive`` partition key, read now."""
+    return _drive_keyed(conn, "vec_clip")
+
+
+def is_text_drive_keyed(conn) -> bool:
+    """Whether ``vec_text`` carries the ``drive`` partition key, read now."""
+    return _drive_keyed(conn, "vec_text")
+
+
+def _drive_keyed_raw(conn: sqlite3.Connection, table: str) -> bool:
     row = conn.execute(
-        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_clip'"),
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
     ).fetchone()
     return row is not None and _DRIVE_RE.search(row[0] or "") is not None
 
 
 def _clip_drive_keyed_raw(conn: sqlite3.Connection) -> bool:
-    row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_clip'",
-    ).fetchone()
-    return row is not None and _DRIVE_RE.search(row[0] or "") is not None
+    return _drive_keyed_raw(conn, "vec_clip")
+
+
+def _text_drive_keyed_raw(conn: sqlite3.Connection) -> bool:
+    return _drive_keyed_raw(conn, "vec_text")
 
 
 def rekey_vector(conn: Connection, table: str, embedding_id: str, embedding_type: str) -> bool:
@@ -363,10 +382,12 @@ def rekey_vector(conn: Connection, table: str, embedding_id: str, embedding_type
     if row is None:
         return False
     conn.execute(text(f"DELETE FROM {table} WHERE embedding_id = :id"), {"id": embedding_id})
+    drive_key = (
+        (table == "vec_clip" and is_clip_drive_keyed(conn))
+        or (table == "vec_text" and is_text_drive_keyed(conn))
+    )
     conn.execute(
-        text(insert_vector_sql(
-            table, drive_key=table == "vec_clip" and is_clip_drive_keyed(conn),
-        )),
+        text(insert_vector_sql(table, drive_key=drive_key)),
         {"id": embedding_id, "type": embedding_type, "vec": row[0]},
     )
     return True
@@ -464,14 +485,19 @@ def _rebuild(conn: sqlite3.Connection, table: str, dim: int) -> int:
     # name, so the new table cannot be created beside it: copy through a plain
     # table instead.
     staging = f"{table}_migrate"
-    if table == "vec_clip":
+    if table in ("vec_clip", "vec_text"):
         conn.execute(
             f"CREATE TABLE {staging} (embedding_id TEXT PRIMARY KEY, "
             f"embedding_type TEXT NOT NULL, drive TEXT, vector BLOB NOT NULL)"
         )
+        partition = (
+            derived_partition_sql("e.embedding_type", "f.file_type")
+            if table == "vec_text"
+            else "e.embedding_type"
+        )
         conn.execute(
             f"INSERT INTO {staging} "
-            f"SELECT v.embedding_id, e.embedding_type, f.drive, v.vector "
+            f"SELECT v.embedding_id, {partition}, f.drive, v.vector "
             f"FROM {table} v JOIN embeddings e ON e.id = v.embedding_id "
             f"LEFT JOIN indexed_files f ON f.file_id = e.file_id"
         )
@@ -489,15 +515,9 @@ def _rebuild(conn: sqlite3.Connection, table: str, dim: int) -> int:
         f"CREATE TABLE {staging} (embedding_id TEXT PRIMARY KEY, "
         f"embedding_type TEXT NOT NULL, vector BLOB NOT NULL)"
     )
-    if table == "vec_text":
-        partition = derived_partition_sql("e.embedding_type", "f.file_type")
-        files_join = " LEFT JOIN indexed_files f ON f.file_id = e.file_id"
-    else:
-        partition = "e.embedding_type"
-        files_join = ""
     conn.execute(
-        f"INSERT INTO {staging} SELECT v.embedding_id, {partition}, v.vector "
-        f"FROM {table} v JOIN embeddings e ON e.id = v.embedding_id{files_join}"
+        f"INSERT INTO {staging} SELECT v.embedding_id, e.embedding_type, v.vector "
+        f"FROM {table} v JOIN embeddings e ON e.id = v.embedding_id"
     )
     count = conn.execute(f"SELECT COUNT(*) FROM {staging}").fetchone()[0]
     conn.execute(f"DROP TABLE {table}")
@@ -774,6 +794,87 @@ def _key_clip_drive(conn: sqlite3.Connection, db_path: str) -> None:
 
     logger.info(
         "clip drive rebuild: done rows_copied=%d orphans_dropped=%d elapsed=%.1fs",
+        copied, total - copied, time.monotonic() - started,
+    )
+
+
+# ---------------------------------------------------------------------------
+# One-time split of vec_text by the file's drive
+# ---------------------------------------------------------------------------
+
+
+def rebuild_text_drive_partition(engine: Engine, db_path: str) -> None:
+    """Give ``vec_text`` the ``drive`` partition key, once.
+
+    Runs on a raw connection in autocommit mode with an explicit BEGIN for the
+    same reason the other rebuilds do: DDL must roll back with the copy. A
+    refusal or a failure is logged and returns, leaving the next start to retry.
+    """
+    if os.environ.get("INTELLIGENCE_SEARCH_DB_PATH", "").strip():
+        return
+    raw = engine.raw_connection()
+    try:
+        dbapi: sqlite3.Connection = raw.driver_connection
+        previous = dbapi.isolation_level
+        dbapi.isolation_level = None
+        previous_cache = dbapi.execute("PRAGMA cache_size").fetchone()[0]
+        try:
+            dbapi.execute(f"PRAGMA cache_size = {_SPLIT_CACHE_KIB}")
+            _key_text_drive(dbapi, db_path)
+        except Exception:
+            logger.exception("text drive rebuild failed; retrying at next start")
+        finally:
+            dbapi.execute(f"PRAGMA cache_size = {int(previous_cache)}")
+            _checkpoint(dbapi)
+            dbapi.isolation_level = previous
+    finally:
+        raw.close()
+
+
+def _key_text_drive(conn: sqlite3.Connection, db_path: str) -> None:
+    if _text_drive_keyed_raw(conn):
+        return
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_text'",
+    ).fetchone()
+    if row is None:
+        return
+    try:
+        marker = conn.execute(
+            "SELECT value FROM index_meta WHERE key = ?", (FRAME_TEXT_SPLIT_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return
+    if marker is None or marker[0] != "1":
+        return
+
+    total = conn.execute("SELECT COUNT(*) FROM vec_text").fetchone()[0]
+    dim = _vec_dim(conn, "vec_text")
+    estimated = total * dim * 4
+    required = _FREE_SPACE_FACTOR * estimated
+    free = shutil.disk_usage(Path(db_path).parent).free
+    if free < required:
+        logger.error(
+            "text drive rebuild: not enough free disk: free=%d required=%d",
+            free, required,
+        )
+        return
+
+    logger.info(
+        "text drive rebuild: start rows=%d estimated_bytes=%d", total, estimated,
+    )
+    started = time.monotonic()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        copied = _rebuild(conn, "vec_text", dim)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+    logger.info(
+        "text drive rebuild: done rows_copied=%d orphans_dropped=%d elapsed=%.1fs",
         copied, total - copied, time.monotonic() - started,
     )
 
@@ -1079,14 +1180,23 @@ def _copy_frames_into_chunked(conn: sqlite3.Connection, dim: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _stored_partition(conn: Connection, table: str, embedding_id: str) -> str | None:
+    # One id per statement: an IN over two or more ids scans the whole vec0 table.
+    return conn.execute(
+        text(f"SELECT embedding_type FROM {table} WHERE embedding_id = :id"),
+        {"id": embedding_id},
+    ).scalar()
+
+
 def repair_unkeyed_rows(engine: Engine) -> dict[str, int]:
     """Give every NULL-partition vec row its embedding's type, or drop it.
 
     Addon code older than the partitioned schema inserts without the partition
     column, and sqlite-vec stores NULL there, which no type-constrained KNN
-    returns. On a keyed ``vec_clip`` the same happens to the ``drive`` column;
-    rows whose file drive exists are re-inserted in it, and rows without a file
-    are left alone. Each row's delete and re-insert commit together.
+    returns. On a keyed ``vec_clip`` or ``vec_text`` the same happens to the
+    ``drive`` column; rows whose file drive exists are re-inserted in it, and
+    rows without a file are left alone. Each row's delete and re-insert commit
+    together.
     """
     rekeyed = dropped = 0
     for table in VEC_TABLES:
@@ -1094,11 +1204,15 @@ def repair_unkeyed_rows(engine: Engine) -> dict[str, int]:
             if not is_partitioned(conn, table):
                 continue
             missing = "embedding_type IS NULL"
-            if table == "vec_clip" and is_clip_drive_keyed(conn):
+            keyed_drive = (
+                (table == "vec_clip" and is_clip_drive_keyed(conn))
+                or (table == "vec_text" and is_text_drive_keyed(conn))
+            )
+            if keyed_drive:
                 missing = (
                     "embedding_type IS NULL OR (drive IS NULL AND EXISTS ("
                     "SELECT 1 FROM embeddings e JOIN indexed_files f "
-                    "ON f.file_id = e.file_id WHERE e.id = vec_clip.embedding_id))"
+                    f"ON f.file_id = e.file_id WHERE e.id = {table}.embedding_id))"
                 )
             ids = [
                 r[0] for r in conn.execute(
@@ -1129,7 +1243,9 @@ def repair_unkeyed_rows(engine: Engine) -> dict[str, int]:
                         )
                         dropped += 1
                     elif rekey_vector(
-                        conn, table, embedding_id, derived_partition(*found),
+                        conn, table, embedding_id,
+                        _stored_partition(conn, table, embedding_id)
+                        or derived_partition(*found),
                     ):
                         rekeyed += 1
 

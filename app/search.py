@@ -39,6 +39,7 @@ from app.vec_partition import (
     frames_moved,
     is_clip_drive_keyed,
     is_frame_text_split,
+    is_text_drive_keyed,
     read_frame_vectors,
     read_vectors,
 )
@@ -372,7 +373,7 @@ def search(
     with ThreadPoolExecutor(max_workers=6) as _pool:
         _f_text = _pool.submit(
             _vector_search_text, text_vector, candidates,
-            mode=mode, file_id_constraint=file_id_constraint,
+            mode=mode, file_id_constraint=file_id_constraint, drive=drive,
         )
         _f_clip = (
             _pool.submit(
@@ -802,6 +803,7 @@ def _vector_search_text(
     mode: SearchMode = "precision",
     include_video_visual_scene: bool = False,
     file_id_constraint: list[str] | None = None,
+    drive: str | None = None,
 ) -> list[_VectorMatch]:
     """Search the text vector table for similar embeddings.
 
@@ -854,11 +856,27 @@ def _vector_search_text(
             f"AND embedding_type IN ({names}) "
             "ORDER BY distance"
         )
+        keyed_knn_sql = (
+            "SELECT embedding_id, distance "
+            "FROM vec_text "
+            "WHERE vector MATCH :vec AND k = :limit "
+            f"AND embedding_type IN ({names}) "
+            "AND drive = :drive "
+            "ORDER BY distance"
+        )
     else:
         knn_sql = (
             "SELECT embedding_id, distance "
             "FROM vec_text "
             "WHERE vector MATCH :vec "
+            "ORDER BY distance "
+            "LIMIT :limit"
+        )
+        keyed_knn_sql = (
+            "SELECT embedding_id, distance "
+            "FROM vec_text "
+            "WHERE vector MATCH :vec "
+            "AND drive = :drive "
             "ORDER BY distance "
             "LIMIT :limit"
         )
@@ -878,10 +896,16 @@ def _vector_search_text(
         )
     else:
         with engine.connect() as conn:
-            rows = conn.execute(
-                sql_text(knn_sql),
-                {"vec": vec_bytes, "limit": limit},
-            ).fetchall()
+            if drive is not None and is_text_drive_keyed(conn):
+                rows = conn.execute(
+                    sql_text(keyed_knn_sql),
+                    {"vec": vec_bytes, "limit": limit, "drive": drive},
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    sql_text(knn_sql),
+                    {"vec": vec_bytes, "limit": limit},
+                ).fetchall()
 
     if not rows:
         return []
@@ -1414,16 +1438,26 @@ def _drive_text_neighbours(
     """The ``limit`` nearest ``text_content`` rows of ``drive``'s active,
     non-picture files. Widens past rows of other drives and pictures the way
     the thumbnail fetch does."""
+    with engine.connect() as conn:
+        keyed = is_text_drive_keyed(conn)
+    knn_sql = (
+        _TEXT_KNN_SQL.replace(
+            " ORDER BY distance", " AND drive = :drive ORDER BY distance",
+        )
+        if keyed
+        else _TEXT_KNN_SQL
+    )
     sizes = sorted(
         {min(limit * factor, _CLIP_DRIVE_FETCH_MAX) for factor in _CLIP_DRIVE_FETCH_FACTORS}
         | {_CLIP_DRIVE_FETCH_MAX}
     )
     kept: list[tuple[str, float]] = []
     for asked in sizes:
+        params = {"vec": vec_bytes, "limit": asked}
+        if keyed:
+            params["drive"] = drive
         with engine.connect() as conn:
-            rows = conn.execute(
-                sql_text(_TEXT_KNN_SQL), {"vec": vec_bytes, "limit": asked}
-            ).fetchall()
+            rows = conn.execute(sql_text(knn_sql), params).fetchall()
         if not rows:
             return []
         with get_search_db_read() as session:
@@ -3861,7 +3895,7 @@ def execute_search_compare(
     text_vector = embed_query(query)
     clip_vector = _safe_clip_embed(query)
 
-    text_matches = _vector_search_text(text_vector, candidates)
+    text_matches = _vector_search_text(text_vector, candidates, drive=drive)
     clip_matches = (
         _vector_search_clip(clip_vector, candidates, drive=drive)
         if clip_vector is not None

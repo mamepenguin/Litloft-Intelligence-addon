@@ -48,6 +48,7 @@ from app.vec_partition import (
     FRAME_TABLE,
     frames_moved,
     is_clip_drive_keyed,
+    is_text_drive_keyed,
     repair_frame_drives,
     repair_unkeyed_rows,
     rekey_frame,
@@ -1904,6 +1905,27 @@ class IndexManager:
                             for embedding_id, embedding_type in frame_rows:
                                 rekey_vector(
                                     session, "vec_clip", embedding_id, embedding_type,
+                                )
+                        if is_text_drive_keyed(session):
+                            text_rows = session.execute(
+                                sql_text(
+                                    "SELECT id FROM embeddings "
+                                    "WHERE file_id = :f AND vector_table = 'vec_text'"
+                                ),
+                                {"f": file_id},
+                            ).fetchall()
+                            for (embedding_id,) in text_rows:
+                                stored = session.execute(
+                                    sql_text(
+                                        "SELECT embedding_type FROM vec_text "
+                                        "WHERE embedding_id = :id"
+                                    ),
+                                    {"id": embedding_id},
+                                ).fetchone()
+                                if stored is None:
+                                    continue
+                                rekey_vector(
+                                    session, "vec_text", embedding_id, stored[0],
                                 )
                         if frames_moved(session):
                             stored_frames = session.execute(

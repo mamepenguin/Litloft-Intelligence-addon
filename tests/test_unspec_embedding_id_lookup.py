@@ -128,6 +128,26 @@ class World:
                     ],
                 )
             for table in {row["table"] for row in text_rows}:
+                has_drive = "drive" in {
+                    r[1] for r in conn.execute(text(f"PRAGMA table_info({table})"))
+                }
+                if has_drive:
+                    conn.execute(
+                        text(
+                            f"INSERT INTO {table}"
+                            "(embedding_id, embedding_type, drive, vector) "
+                            "VALUES (:i, :t, :d, :v)"
+                        ),
+                        [
+                            {
+                                "i": row["id"], "t": row["etype"],
+                                "d": self._files[row["file_id"]]["drive"],
+                                "v": row["vector"].astype(np.float32).tobytes(),
+                            }
+                            for row in text_rows if row["table"] == table
+                        ],
+                    )
+                    continue
                 conn.execute(
                     text(
                         f"INSERT INTO {table}(embedding_id, embedding_type, vector) "

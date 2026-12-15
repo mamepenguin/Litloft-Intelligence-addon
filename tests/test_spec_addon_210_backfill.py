@@ -113,6 +113,7 @@ class World:
                 self.index.put_vector(
                     "vec_text", f"txt_{file_id}_{seg.chunk}",
                     vector_for("old " + seg.text, self.dim), partition="frame_text",
+                    drive="family",
                 )
         if rule is not None:
             self.set_rule(file_id, rule)
@@ -130,7 +131,7 @@ class World:
             ))
         self.index.put_vector(
             "vec_text", f"txt_{file_id}_0", vector_for("doc", self.dim),
-            partition="text_content",
+            partition="text_content", drive="family",
         )
 
     def set_rule(self, file_id: str, rule: int | None) -> None:

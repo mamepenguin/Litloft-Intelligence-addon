@@ -101,7 +101,23 @@ def add_rows(index, rows: list[Row]) -> None:
     keyed = [r for r in rows if r.stored_partition is not NULL]
     unkeyed = [r for r in rows if r.stored_partition is NULL]
     with index.engine.begin() as conn:
-        if keyed:
+        has_drive = "drive" in {
+            row[1] for row in conn.execute(text("PRAGMA table_info(vec_text)"))
+        }
+        if keyed and has_drive:
+            conn.execute(
+                text(
+                    "INSERT INTO vec_text(embedding_id, embedding_type, drive, vector) "
+                    "VALUES (:i, :t, :d, :v)"
+                ),
+                [
+                    {"i": r.emb_id, "t": r.stored_partition,
+                     "d": r.drive if r.mime is not None else None,
+                     "v": np.asarray(r.vector, dtype=np.float32).tobytes()}
+                    for r in keyed
+                ],
+            )
+        elif keyed:
             conn.execute(
                 text(
                     "INSERT INTO vec_text(embedding_id, embedding_type, vector) "
