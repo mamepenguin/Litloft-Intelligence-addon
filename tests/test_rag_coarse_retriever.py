@@ -65,6 +65,8 @@ def _patch_db(monkeypatch, *, vec_rows, drive_count):
     engine = MagicMock()
     engine.connect = _engine_connect
     monkeypatch.setattr(cr_mod, "get_search_engine", lambda: engine)
+    # The mocked connection has no schema to read; these tests pin the unkeyed SQL.
+    monkeypatch.setattr(cr_mod, "is_text_drive_keyed", lambda _conn: False)
 
     # Drive file count session.
     session = MagicMock()

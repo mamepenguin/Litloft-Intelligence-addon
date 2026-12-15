@@ -511,11 +511,10 @@ def _safe_clip_embed(query: str) -> np.ndarray | None:
         CLIP embedding vector or None.
     """
     try:
-        vector = embed_text_clip(query)
+        return embed_text_clip(query)
     except Exception as e:
         logger.warning("CLIP text embedding failed: %s", e)
         return None
-    return vector if isinstance(vector, np.ndarray) else None
 
 
 #: A scope with at most this many rows of a vector table is ranked exactly;

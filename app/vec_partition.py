@@ -340,8 +340,7 @@ def _drive_keyed(conn, table: str) -> bool:
         text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :n"),
         {"n": table},
     ).fetchone()
-    sql = row[0] if row is not None else ""
-    return isinstance(sql, (str, bytes)) and _DRIVE_RE.search(sql) is not None
+    return row is not None and _DRIVE_RE.search(row[0] or "") is not None
 
 
 def is_clip_drive_keyed(conn) -> bool:

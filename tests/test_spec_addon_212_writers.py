@@ -504,6 +504,7 @@ def test_spec_addon_212_i6_a_cross_drive_move_carries_every_text_row_to_the_new_
     patch_everywhere(
         monkeypatch, "embed_query", lambda *_a, **_k: unit(search_index.dim("vec_text"), 0),
     )
+    patch_everywhere(monkeypatch, "embed_text_clip", lambda *_a, **_k: None)
     monkeypatch.setattr(
         search_mod, "settings",
         dataclasses.replace(search_mod.settings, search=SearchConfig(
