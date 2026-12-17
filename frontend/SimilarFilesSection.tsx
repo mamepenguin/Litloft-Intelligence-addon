@@ -193,7 +193,7 @@ export default function SimilarFilesSection({ fileId, drive }: SimilarFilesSecti
                       src={`/api/files/${item.file_id}/thumbnail`}
                       alt=""
                       loading="lazy"
-                      className="h-full w-full object-cover transition-transform group-hover:scale-105"
+                      className="h-full w-full object-cover transition-transform"
                       onError={(e) => {
                         e.currentTarget.style.display = "none";
                       }}
