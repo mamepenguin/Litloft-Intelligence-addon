@@ -27,6 +27,8 @@ import { ChevronDown, Sparkles } from "lucide-react";
 
 import { useFileAiActions } from "@/lib/fileAiActions";
 import { DismissScrim } from "@/components/DismissScrim";
+import { PhoneMenuSheet } from "@/components/PhoneMenuSheet";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { useShortcuts } from "@/hooks/useShortcuts";
 import { OVERLAY_PRIORITY } from "@/lib/shortcuts";
 
@@ -52,6 +54,7 @@ interface FileAIActionsButtonProps {
 export default function FileAIActionsButton({ fileId }: FileAIActionsButtonProps) {
   const t = useTranslations("file");
   const actions = useFileAiActions(fileId);
+  const isMobile = useIsMobile();
   const [open, setOpen] = useState(false);
   /**
    * Which way the menu hangs, measured rather than declared.
@@ -125,11 +128,7 @@ export default function FileAIActionsButton({ fileId }: FileAIActionsButtonProps
       //
       // The walk stops at a `fixed` ancestor because such a box is laid
       // out against the viewport, so nothing above it clips what is
-      // inside — and that is the case this exists for: at rest the file
-      // detail draws this row in the sheet's 56px resting strip, which
-      // core's `MobileInspectorSheet` positions `fixed bottom-0`. There
-      // is nothing below the trigger there, so a menu that could only
-      // hang downward hung off the bottom of the screen.
+      // inside.
       //
       // **The same walk core's `FileActions` runs**, line for line —
       // the `[...]` beside this button in the same row. It was a subset
@@ -172,13 +171,6 @@ export default function FileAIActionsButton({ fileId }: FileAIActionsButtonProps
       // hang leftward from the trigger's right edge unless that would
       // cross the frame's left edge, in which case hang rightward from
       // its left edge instead.
-      //
-      // The default matters here rather than being a coin toss. This row
-      // is drawn at the *right* of the sheet's strip — the file's name
-      // takes the width with `flex-1` and the action row is
-      // `flex-shrink-0` after it — so a menu that always hung rightward
-      // ran off the screen by more than a third of itself at every phone
-      // width, which is what this replaces.
       setAlignLeft(trigger.right - MENU_WIDTH_PX < frame.left);
 
       // The gap is the same 4px in both directions, so it decides only
@@ -203,12 +195,29 @@ export default function FileAIActionsButton({ fileId }: FileAIActionsButtonProps
     const observer = new ResizeObserver(measure);
     observer.observe(menu);
     return () => observer.disconnect();
-  }, [open, actions.length]);
+  }, [open, isMobile, actions.length]);
 
   if (actions.length === 0) return null;
 
   const busy = actions.some((action) => action.busy);
   const label = t("aiFileActions", { defaultMessage: "AI" });
+
+  const menuRows = actions.map((action) => {
+    const Icon = action.icon;
+    return (
+      <button
+        key={action.id}
+        type="button"
+        role="menuitem"
+        disabled={action.busy}
+        onClick={() => handleRun(action.run)}
+        className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-text-primary transition-colors hover:bg-bg-elevated disabled:opacity-50"
+      >
+        <Icon size={16} className="flex-shrink-0 text-text-muted" />
+        <span className="flex-1">{action.label}</span>
+      </button>
+    );
+  });
 
   return (
     <div ref={wrapperRef} className="relative flex items-center">
@@ -242,38 +251,24 @@ export default function FileAIActionsButton({ fileId }: FileAIActionsButtonProps
         <ChevronDown size={14} className="text-text-muted" />
       </button>
 
-      {open && (
+      {open && isMobile && (
+        <PhoneMenuSheet onDismiss={() => setOpen(false)} label={label}>
+          {menuRows}
+        </PhoneMenuSheet>
+      )}
+
+      {open && !isMobile && (
         <DismissScrim
           onDismiss={() => setOpen(false)}
           // No tint, and the tier is all this box is: core's primitive
           // dismisses on a press outside the menu and swallows the click
           // that press produces, so nothing here depends on the scrim
-          // being the element a tap reaches. Which matters twice over in
-          // the Bottom Sheet, where `fixed inset-0` resolves against
-          // vaul's transform and covers the drawer rather than the page.
+          // being the element a tap reaches.
           className="fixed inset-0 z-30"
         >
           <div
             ref={menuRef}
             role="menu"
-            // Anchored to the trigger at every width, like `FileActions`
-            // beside it in the same row — and, like it, on **both axes**
-            // in the direction the box says there is room for. The
-            // vertical half alone left the menu hanging a third of its
-            // width off the right edge of every phone, because the row
-            // this button sits in is drawn at the right of the strip.
-            //
-            // On a phone this row is drawn *inside* the Bottom Sheet, and
-            // `Drawer.Content` carries a transform: a `fixed` box there
-            // resolves against the drawer, not the viewport. The drawer
-            // hangs below the fold by however far vaul has translated it,
-            // so a menu pinned to "the bottom of the screen" landed below
-            // the screen. Measured before this change, at 500x819: the
-            // menu's top was 1008 — 189px past the bottom edge.
-            //
-            // Anchoring removes the question rather than answering it:
-            // `absolute` resolves against the wrapper above, which is on
-            // screen wherever the sheet is.
             // **No entry animation**, which is a change and not an
             // omission. `DESIGN.md` §Animation files `animate-fade-in-scale`
             // under modals and dialogs; core's `FileActions` — the only
@@ -286,22 +281,7 @@ export default function FileAIActionsButton({ fileId }: FileAIActionsButtonProps
               openUp ? "bottom-full mb-1" : "top-full mt-1"
             } ${alignLeft ? "left-0" : "right-0"}`}
           >
-            {actions.map((action) => {
-              const Icon = action.icon;
-              return (
-                <button
-                  key={action.id}
-                  type="button"
-                  role="menuitem"
-                  disabled={action.busy}
-                  onClick={() => handleRun(action.run)}
-                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-text-primary transition-colors hover:bg-bg-elevated disabled:opacity-50"
-                >
-                  <Icon size={16} className="flex-shrink-0 text-text-muted" />
-                  <span className="flex-1">{action.label}</span>
-                </button>
-              );
-            })}
+            {menuRows}
           </div>
         </DismissScrim>
       )}
