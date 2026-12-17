@@ -106,8 +106,8 @@ function ProgressBar({
           (DESIGN.md §2.2 keeps it for CTAs). */}
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-bg-elevated">
         <div
-          className="h-full rounded-full bg-accent-teal transition-all"
-          style={{ width: `${Math.min(percent, 100)}%` }}
+          className="h-full w-full origin-left bg-accent-teal transition-transform"
+          style={{ transform: `scaleX(${Math.min(percent, 100) / 100})` }}
         />
       </div>
     </div>
