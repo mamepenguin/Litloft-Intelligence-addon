@@ -422,7 +422,7 @@ function CitationCard({
             src={`/api/files/${citation.file_id}/thumbnail`}
             alt={citation.filename}
             loading="lazy"
-            className="h-16 w-16 flex-shrink-0 rounded-lg object-cover"
+            className="h-16 w-16 flex-shrink-0 rounded-lg bg-bg-elevated object-cover"
           />
         )}
         <div className="min-w-0 flex-1">
