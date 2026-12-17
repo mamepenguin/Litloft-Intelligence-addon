@@ -415,6 +415,34 @@ describe("IntelligenceAskPage — progressive citations + thinking indicator", (
     });
   });
 
+  it("SPEC-ADDON-214 (SPEC-CORE-215): an image citation's thumbnail box carries the bg-bg-elevated fill until the picture is drawn", async () => {
+    await mountAndStart();
+    await act(async () => {
+      streamState.current.push({ kind: "keywords", keywords: "x" });
+      streamState.current.push({ kind: "sources", sources: [] });
+      streamState.current.push({ kind: "answer_chunk", delta: "See the photo [1]." });
+      const imageCitation: Citation = {
+        file_id: "img-1",
+        drive: "family",
+        filename: "sunset.jpg",
+        file_type: "image",
+        quote: "A sunset over the ocean",
+        relevance: 0.9,
+        segment_location: null,
+      };
+      streamState.current.push({ kind: "citation", citation: imageCitation, index: 1 });
+    });
+    const thumb = await screen.findByTestId("ask-citation-thumbnail-1");
+    const filled =
+      thumb.classList.contains("bg-bg-elevated") ||
+      (thumb.parentElement?.classList.contains("bg-bg-elevated") ?? false);
+    expect(filled).toBe(true);
+    await act(async () => {
+      streamState.current.push({ kind: "done" });
+      streamState.current.end();
+    });
+  });
+
   it("does not render a thumbnail for non-image citations", async () => {
     await mountAndStart();
     await act(async () => {
