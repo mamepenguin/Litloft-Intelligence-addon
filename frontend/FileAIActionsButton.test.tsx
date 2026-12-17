@@ -656,15 +656,7 @@ describe("FileAIActionsButton", () => {
     expect(screen.getByRole("menu").className).toContain("bottom-full");
   });
 
-  it("anchors the menu to the trigger rather than to the screen", () => {
-    // The Bottom Sheet is why. This row is drawn inside `Drawer.Content`,
-    // which carries a transform, so a `fixed` box there resolves against
-    // the drawer instead of the viewport — and the drawer hangs below the
-    // fold by however far vaul has translated it. The menu used to be
-    // `fixed inset-x-2 bottom-4` below `sm` and landed off the bottom of
-    // the screen; `absolute` resolves against the wrapper, which is on
-    // screen wherever the sheet is.
-    //
+  it("from 768px, anchors the menu to the trigger rather than to the screen", () => {
     // A spelling check, and it says so: jsdom lays nothing out, so what
     // is asserted is the class list. The geometry is measured in core's
     // `e2e-components/popup-dismiss.spec.ts`, in a real browser, inside a
@@ -687,6 +679,70 @@ describe("FileAIActionsButton", () => {
     expect(
       [menu.className.includes("top-full"), menu.className.includes("bottom-full")],
     ).toEqual([true, false]);
+  });
+
+  describe("SPEC-ADDON-215 below 768px", () => {
+    const originalWidth = window.innerWidth;
+
+    function setWidth(width: number) {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: width,
+      });
+    }
+
+    afterEach(() => {
+      setWidth(originalWidth);
+    });
+
+    function openAt(width: number, busy = false, onRun?: () => void) {
+      setWidth(width);
+      const view = renderWithStack(
+        <>
+          <Offering
+            fileId="f1"
+            kind="summary"
+            labelKey="summaryGenerate"
+            active
+            busy={busy}
+            onRun={onRun}
+          />
+          <FileAIActionsButton fileId="f1" />
+        </>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "AI" }));
+      return view;
+    }
+
+    it.each([
+      [767, false],
+      [768, true],
+    ])("at %ipx, keeps the menu in its row: %s", (width, inRow) => {
+      const { container } = openAt(width);
+      expect(container.contains(screen.getByRole("menu"))).toBe(inRow);
+    });
+
+    it.each([767, 768])("at %ipx, disables a row whose job is running", (width) => {
+      openAt(width, true);
+      expect(screen.getByRole("menuitem")).toBeDisabled();
+    });
+
+    it("runs the chosen row and closes", () => {
+      const onRun = vi.fn();
+      openAt(375, false, onRun);
+      fireEvent.click(screen.getByRole("menuitem"));
+      expect(onRun).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+
+    it("closes on Escape and puts focus back on the button", () => {
+      openAt(375);
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(screen.getByRole("button", { name: "AI" })).toHaveFocus();
+    });
   });
 
   it("uses no emoji", () => {
