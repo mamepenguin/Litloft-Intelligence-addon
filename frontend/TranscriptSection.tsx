@@ -95,7 +95,7 @@ const CJK_LANGUAGES = /^(ja|zh|ko|th)/i;
 
 /** Reveals a row's secondary controls on hover and focus. */
 const REVEAL =
-  "opacity-0 transition-opacity group-hover/cue:opacity-100 group-focus-within/cue:opacity-100";
+  "opacity-0 transition-opacity group-hover-only/cue:opacity-100 group-focus-within/cue:opacity-100";
 
 /**
  * A strip button: 28px tall, with the hit area reaching 44×44 through a

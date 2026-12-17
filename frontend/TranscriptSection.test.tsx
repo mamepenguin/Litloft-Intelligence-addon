@@ -1098,7 +1098,7 @@ describe("TranscriptSection — in a host whose scroller encloses the list", () 
 // same four words several hundred times over, with nothing to say which
 // line each one would quote.
 //
-// The reveal itself is CSS (`opacity-0` lifted by `group-hover/cue`,
+// The reveal itself is CSS (`opacity-0` lifted by `group-hover-only/cue`,
 // `group-focus-within/cue`), and jsdom loads no stylesheet, so no
 // assertion here can see the button appear. What these check is the
 // contract the CSS hangs off: the row is the group, the button names the
@@ -1154,7 +1154,7 @@ describe("TranscriptSection — per-row capture buttons", () => {
       // Hover anywhere on the row, or focus the row's seek button, and
       // the quote button comes with it.
       expect(
-        button.classList.contains("group-hover/cue:opacity-100"),
+        button.classList.contains("group-hover-only/cue:opacity-100"),
       ).toBe(true);
       expect(
         button.classList.contains("group-focus-within/cue:opacity-100"),
