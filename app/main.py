@@ -38,6 +38,7 @@ from app.routers import (
     scenes,
     search,
     similar,
+    suggested_tag_index,
     summaries,
     video_visual,
     vision,
@@ -530,6 +531,7 @@ app.include_router(webhooks.router)
 app.include_router(queue.router)
 app.include_router(similar.router)
 app.include_router(files.router)
+app.include_router(suggested_tag_index.router)
 app.include_router(pickup.router)
 app.include_router(summaries.router)
 app.include_router(chapter_suggestions.router)

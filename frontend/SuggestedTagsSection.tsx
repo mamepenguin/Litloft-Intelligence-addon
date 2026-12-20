@@ -6,7 +6,7 @@ import { Check, CheckCheck, RefreshCw, Sparkles, X } from "lucide-react";
 import { getSuggestedTags, dismissSuggestedTags, regenerateSuggestedTags } from "./api";
 import type { SuggestedTagsResponse } from "./api";
 import { fetchJSON } from "@/lib/api";
-import { ConflictError, saveFileTags } from "@/lib/tags";
+import { mergeAndSaveTags } from "./mergeAndSaveTags";
 import { useOfferIntelligenceAction } from "./offerIntelligenceAction";
 import { GeneratingRow } from "./GeneratingRow";
 import type { FileItem } from "@/types";
@@ -14,35 +14,6 @@ import type { FileItem } from "@/types";
 interface SuggestedTagsSectionProps {
   fileId: string;
   drive: string;
-}
-
-/**
- * Append ``newTags`` to the file's current tags and persist. Routes
- * through ``saveFileTags`` so ``.md`` files write their frontmatter
- * (spec ``docs/superpowers/specs/2026-04-24-knowledge-tag-unification.md``
- * §D3/D9). Without this dispatch, approving a suggested tag on a ``.md``
- * would write ``File.tags`` directly and get overwritten on the next
- * scanner pass.
- *
- * On ``ConflictError`` the file is refetched and the save retried once
- * — frontmatter may have changed under us between the fetch and the
- * write (scanner re-index, another client editing). A single retry
- * covers the common case; persistent conflicts propagate to the caller.
- */
-async function mergeAndSaveTags(
-  file: FileItem,
-  newTags: string[],
-): Promise<void> {
-  const merged = [...new Set([...file.tags, ...newTags])];
-  try {
-    await saveFileTags(file, merged);
-    return;
-  } catch (err) {
-    if (!(err instanceof ConflictError)) throw err;
-  }
-  const fresh = await getFileData(file.id);
-  const remerged = [...new Set([...fresh.tags, ...newTags])];
-  await saveFileTags(fresh, remerged);
 }
 
 async function getFileData(fileId: string): Promise<FileItem> {
@@ -193,6 +164,12 @@ export default function SuggestedTagsSection({ fileId, drive }: SuggestedTagsSec
         {data?.model && (
           <span className="text-[10px] text-text-muted/50">{data.model}</span>
         )}
+        <a
+          href={`/drive/${encodeURIComponent(drive)}/addons/intelligence/ai-tags`}
+          className="ml-auto rounded-lg px-2 py-1 text-[11px] text-text-muted transition-colors hover:bg-bg-elevated hover:text-text-primary"
+        >
+          {t("viewAiTags", { defaultMessage: "View AI tags" })}
+        </a>
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">

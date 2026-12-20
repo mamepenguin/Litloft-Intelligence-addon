@@ -712,6 +712,44 @@
         "response_filter": null
       },
       {
+        "path": "/suggested-tag-index/tags",
+        "methods": [
+          "GET"
+        ],
+        "pre_check": {
+          "type": "addon_feature",
+          "feature": "auto_tags"
+        },
+        "require_drive": true,
+        "response_filter": null,
+        "timeout": 30
+      },
+      {
+        "path": "/suggested-tag-index/files",
+        "methods": [
+          "GET"
+        ],
+        "pre_check": {
+          "type": "addon_feature",
+          "feature": "auto_tags"
+        },
+        "require_drive": true,
+        "response_filter": null,
+        "timeout": 30
+      },
+      {
+        "path": "/suggested-tag-index/dismiss",
+        "methods": [
+          "POST"
+        ],
+        "pre_check": {
+          "type": "addon_feature",
+          "feature": "auto_tags"
+        },
+        "require_drive": true,
+        "response_filter": null
+      },
+      {
         "path": "/files/{file_id}/summary",
         "methods": [
           "GET"

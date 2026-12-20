@@ -681,6 +681,60 @@ export async function batchSuggestedTags(
   );
 }
 
+export interface SuggestedTagIndexRow {
+  tag: string;
+  count: number;
+}
+
+export type SuggestedTagIndexResponse =
+  | { available: false }
+  | { available: true; total_tags: number; tags: SuggestedTagIndexRow[] };
+
+export type SuggestedTagFileIdsResponse =
+  | { available: false }
+  | { available: true; tag: string; total: number; file_ids: string[] };
+
+export async function getSuggestedTagIndex(
+  drive: string,
+  q = "",
+  signal?: AbortSignal,
+): Promise<SuggestedTagIndexResponse> {
+  const search = new URLSearchParams();
+  if (q) search.set("q", q);
+  const qs = search.toString();
+  return fetchJSONWithDetail<SuggestedTagIndexResponse>(
+    `${API_BASE}/addons/intelligence/suggested-tag-index/tags${qs ? `?${qs}` : ""}`,
+    { headers: driveHeaders(drive), signal },
+  );
+}
+
+export async function getSuggestedTagFiles(
+  drive: string,
+  tag: string,
+  signal?: AbortSignal,
+): Promise<SuggestedTagFileIdsResponse> {
+  const search = new URLSearchParams({ tag });
+  return fetchJSONWithDetail<SuggestedTagFileIdsResponse>(
+    `${API_BASE}/addons/intelligence/suggested-tag-index/files?${search.toString()}`,
+    { headers: driveHeaders(drive), signal },
+  );
+}
+
+export async function dismissSuggestedTag(
+  fileId: string,
+  tag: string,
+  drive: string,
+): Promise<void> {
+  await fetchJSONWithDetail<{ status: string }>(
+    `${API_BASE}/addons/intelligence/suggested-tag-index/dismiss`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...driveHeaders(drive) },
+      body: JSON.stringify({ file_id: fileId, tag }),
+    },
+  );
+}
+
 // LLM-derived chapter candidates. Candidates stay in the Intelligence
 // database until the user approves the whole set; approval promotes them
 // into core's curated chapters through the addon backend.
