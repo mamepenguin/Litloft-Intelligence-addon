@@ -49,6 +49,16 @@ def _normalize(vectors: np.ndarray) -> np.ndarray:
     return (vectors / np.where(norms == 0, 1.0, norms)).astype(np.float32)
 
 
+def _tokens_without_padding(encoding) -> list[int]:
+    # A tokenizer.json that enables padding (granite's does) pads encode_batch to the
+    # longest row; the attention mask says which ids are real.
+    ids = list(encoding.ids)
+    mask = getattr(encoding, "attention_mask", None)
+    if mask is None:
+        return ids
+    return ids[: sum(1 for flag in mask if flag)]
+
+
 def encode_texts(session, tokenizer, meta: dict, texts: list[str]) -> np.ndarray:
     dim = int(meta["dim"])
     if not texts:
@@ -56,7 +66,7 @@ def encode_texts(session, tokenizer, meta: dict, texts: list[str]) -> np.ndarray
 
     cleaned = [str(text).strip() for text in texts]
     encodings = tokenizer.encode_batch(cleaned)
-    id_rows = [list(encoding.ids) for encoding in encodings]
+    id_rows = [_tokens_without_padding(encoding) for encoding in encodings]
     count = len(id_rows)
     result = np.empty((count, dim), dtype=np.float32)
 

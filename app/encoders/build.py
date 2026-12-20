@@ -68,8 +68,11 @@ def _export_transformer(sentence_model, out_path: Path) -> None:
 
     wrapper = _TextExport(transformer)
     wrapper.eval()
-    dummy_ids = torch.ones((1, 8), dtype=torch.long)
-    dummy_mask = torch.ones((1, 8), dtype=torch.long)
+    # A mask with padding in it: a traced graph keeps whichever attention branch the
+    # example takes, and an all-ones mask makes padded rows wrong for some models.
+    dummy_ids = torch.ones((2, 8), dtype=torch.long)
+    dummy_mask = torch.ones((2, 8), dtype=torch.long)
+    dummy_mask[1, 5:] = 0
     kwargs = {}
     import inspect
 
@@ -183,9 +186,14 @@ def _build_text(model: str, out_dir: Path, cache_dir: Path) -> dict:
         passage_prefix + item for item in base
     ]
     torch_single = [emb[0] for emb in (_torch_encode(sentence_model, [item]) for item in variants)]
-    torch_batch = _torch_encode(sentence_model, variants)
+    half = len(base)
+    torch_batch = list(_torch_encode(sentence_model, variants[:half])) + list(
+        _torch_encode(sentence_model, variants[half:])
+    )
     onnx_single = [text.encode_texts(session, tokenizer, meta, [item])[0] for item in variants]
-    onnx_batch = text.encode_texts(session, tokenizer, meta, variants)
+    onnx_batch = list(text.encode_texts(session, tokenizer, meta, variants[:half])) + list(
+        text.encode_texts(session, tokenizer, meta, variants[half:])
+    )
     lowest = 1.0
     failed_index = None
     for index, (left, right) in enumerate(zip(torch_single, onnx_single)):
