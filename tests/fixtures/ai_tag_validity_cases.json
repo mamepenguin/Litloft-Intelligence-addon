@@ -1,0 +1,14 @@
+[
+  {"name": "plain lowercase word", "tag": "beach", "valid": true},
+  {"name": "capitals, hyphen, underscore and digit", "tag": "Foo-bar_1", "valid": true},
+  {"name": "a single character", "tag": "a", "valid": true},
+  {"name": "exactly 30 characters", "tag": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "valid": true},
+  {"name": "letters that are not ASCII", "tag": "日本語", "valid": true},
+  {"name": "31 characters", "tag": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "valid": false},
+  {"name": "a space inside", "tag": "has space", "valid": false},
+  {"name": "an exclamation mark", "tag": "has!bang", "valid": false},
+  {"name": "a slash", "tag": "a/b", "valid": false},
+  {"name": "a leading hash", "tag": "#tag", "valid": false},
+  {"name": "a trailing dot", "tag": "tag.", "valid": false},
+  {"name": "the empty string", "tag": "", "valid": false}
+]
