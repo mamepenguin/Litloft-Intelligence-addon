@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 import { useCurrentDrive } from "@/components/CurrentDriveProvider";
@@ -27,6 +27,25 @@ const PAGE_SIZE = 60;
 const MAX_CONCURRENT = 4;
 const SEARCH_DEBOUNCE_MS = 250;
 const MAX_TAGS = 10;
+const SIDE_BY_SIDE_QUERY = "(min-width: 640px)";
+
+function subscribeToMedia(onChange: () => void): () => void {
+  if (typeof window.matchMedia !== "function") return () => {};
+  const mql = window.matchMedia(SIDE_BY_SIDE_QUERY);
+  mql.addEventListener("change", onChange);
+  return () => mql.removeEventListener("change", onChange);
+}
+
+function isSideBySideNow(): boolean {
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(SIDE_BY_SIDE_QUERY).matches
+  );
+}
+
+function useSideBySideLayout(): boolean {
+  return useSyncExternalStore(subscribeToMedia, isSideBySideNow, () => false);
+}
 
 const fold = (value: string) => value.trim().toLowerCase();
 
@@ -160,12 +179,17 @@ export default function AiTagsPageContainer() {
 
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [tagList, setTagList] = useState<
-    Awaited<ReturnType<typeof getSuggestedTagIndex>> | null
-  >(null);
+  const [tagIndex, setTagIndex] = useState<{
+    data: Awaited<ReturnType<typeof getSuggestedTagIndex>> | null;
+    total: number | null;
+  }>({ data: null, total: null });
+  const tagList = tagIndex.data;
+  const totalTags = tagIndex.total;
   const [tagListLoading, setTagListLoading] = useState(true);
   const [tagListError, setTagListError] = useState<TagListError>(null);
   const [tagListReloadTick, setTagListReloadTick] = useState(0);
+  const isWide = useSideBySideLayout();
+  const autoSelectedRef = useRef<string | null>(null);
 
   const [tagFiles, setTagFiles] = useState<
     Awaited<ReturnType<typeof getSuggestedTagFiles>> | null
@@ -208,12 +232,20 @@ export default function AiTagsPageContainer() {
   useEffect(() => {
     if (!activeDrive) return;
     const request = ++tagsReqRef.current;
+    const query = debouncedQuery;
     let cancelled = false;
     setTagListLoading(true);
-    getSuggestedTagIndex(activeDrive, debouncedQuery)
+    getSuggestedTagIndex(activeDrive, query)
       .then((res) => {
         if (cancelled || request !== tagsReqRef.current) return;
-        setTagList(res);
+        setTagIndex((prev) => ({
+          data: res,
+          total: res.available
+            ? query === ""
+              ? res.total_tags
+              : (prev.total ?? res.total_tags)
+            : null,
+        }));
         setTagListError(null);
       })
       .catch((err) => {
@@ -229,6 +261,41 @@ export default function AiTagsPageContainer() {
       cancelled = true;
     };
   }, [activeDrive, debouncedQuery, tagListReloadTick]);
+
+  useEffect(() => {
+    if (selectedTag !== "") {
+      autoSelectedRef.current = null;
+      return;
+    }
+    if (
+      !isWide ||
+      !activeDrive ||
+      tagListLoading ||
+      tagListError !== null ||
+      !tagList ||
+      !tagList.available ||
+      tagList.tags.length === 0
+    ) {
+      return;
+    }
+    const firstTag = [...tagList.tags].sort(
+      (a, b) => b.count - a.count || a.tag.localeCompare(b.tag),
+    )[0]?.tag;
+    if (!firstTag) return;
+    const key = `${activeDrive}\u0000${firstTag}`;
+    if (autoSelectedRef.current === key) return;
+    autoSelectedRef.current = key;
+    router.replace(`${basePath}?tag=${encodeURIComponent(firstTag)}`);
+  }, [
+    activeDrive,
+    basePath,
+    isWide,
+    router,
+    selectedTag,
+    tagList,
+    tagListError,
+    tagListLoading,
+  ]);
 
   useEffect(() => {
     if (!activeDrive || !selectedTag) {
@@ -341,6 +408,38 @@ export default function AiTagsPageContainer() {
     );
   }
 
+  function dropFileFromTagRow(tag: string) {
+    const key = fold(tag);
+    if (!key) return;
+    setTagIndex((prev) => {
+      const data = prev.data;
+      if (!data || !data.available) return prev;
+      const index = data.tags.findIndex((row) => fold(row.tag) === key);
+      if (index < 0) return prev;
+      const row = data.tags[index];
+      if (row.count <= 1) {
+        return {
+          data: {
+            ...data,
+            total_tags: Math.max(0, data.total_tags - 1),
+            tags: data.tags.filter((_, i) => i !== index),
+          },
+          total:
+            prev.total === null ? null : Math.max(0, prev.total - 1),
+        };
+      }
+      return {
+        ...prev,
+        data: {
+          ...data,
+          tags: data.tags.map((rowItem, i) =>
+            i === index ? { ...rowItem, count: rowItem.count - 1 } : rowItem,
+          ),
+        },
+      };
+    });
+  }
+
   function clearCardError(fileId: string) {
     setCardErrors((prev) => {
       if (!(fileId in prev)) return prev;
@@ -370,6 +469,7 @@ export default function AiTagsPageContainer() {
       }));
     } else {
       dropHeldId(file.id);
+      dropFileFromTagRow(selectedTag);
     }
     setBusyIds((prev) => {
       const next = new Set(prev);
@@ -393,6 +493,7 @@ export default function AiTagsPageContainer() {
       await dismissSuggestedTag(file.id, selectedTag, activeDrive);
       if (!mountedRef.current) return;
       dropHeldId(file.id);
+      dropFileFromTagRow(selectedTag);
     } catch {
       if (!mountedRef.current) return;
       setCardErrors((prev) => ({
@@ -498,6 +599,7 @@ export default function AiTagsPageContainer() {
         }
         if (outcome.kind !== "failed") {
           dropHeldId(id);
+          dropFileFromTagRow(tag);
         }
         setRunning((prev) =>
           prev ? { ...prev, processed: prev.processed + 1 } : prev,
@@ -546,18 +648,27 @@ export default function AiTagsPageContainer() {
     router.push(`${basePath}?tag=${encodeURIComponent(tag)}`);
   }
 
+  function handleClearTag() {
+    if (running !== null) return;
+    router.push(basePath);
+  }
+
   return (
     <AiTagsPagePresenter
       drive={activeDrive}
       basePath={basePath}
       tagList={tagList}
+      totalTags={totalTags}
       tagListLoading={tagListLoading}
       tagListError={tagListError}
       searchInput={searchInput}
+      searchQuery={debouncedQuery}
       onSearchInputChange={setSearchInput}
       onRetryTags={() => setTagListReloadTick((value) => value + 1)}
       selectedTag={selectedTag}
       onSelectTag={handleSelectTag}
+      onClearTag={handleClearTag}
+      isWide={isWide}
       tagFiles={tagFiles}
       tagFilesLoading={tagFilesLoading}
       tagFilesError={tagFilesError}

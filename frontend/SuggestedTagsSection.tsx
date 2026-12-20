@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
+import Link from "next/link";
 import { Check, CheckCheck, RefreshCw, Sparkles, X } from "lucide-react";
 import { getSuggestedTags, dismissSuggestedTags, regenerateSuggestedTags } from "./api";
 import type { SuggestedTagsResponse } from "./api";
@@ -164,12 +165,12 @@ export default function SuggestedTagsSection({ fileId, drive }: SuggestedTagsSec
         {data?.model && (
           <span className="text-[10px] text-text-muted/50">{data.model}</span>
         )}
-        <a
+        <Link
           href={`/drive/${encodeURIComponent(drive)}/addons/intelligence/ai-tags`}
           className="ml-auto rounded-lg px-2 py-1 text-[11px] text-text-muted transition-colors hover:bg-bg-elevated hover:text-text-primary"
         >
           {t("viewAiTags", { defaultMessage: "View AI tags" })}
-        </a>
+        </Link>
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">

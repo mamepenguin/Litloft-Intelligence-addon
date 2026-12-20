@@ -8,6 +8,7 @@
 
 import { useCallback, useState } from "react";
 import { useTranslations } from "next-intl";
+import Link from "next/link";
 import { BookOpen, ImageIcon, Sparkles, Tags } from "lucide-react";
 
 import { ActionMenuItem } from "@/components/ActionMenuItem";
@@ -172,7 +173,7 @@ export default function FolderAIActionsMenuItems({
         onClick={handleTags}
         disabled={busy("tags")}
       />
-      <a
+      <Link
         href={`/drive/${encodeURIComponent(drive)}/addons/intelligence/ai-tags`}
         role="menuitem"
         onClick={onRequestClose}
@@ -180,7 +181,7 @@ export default function FolderAIActionsMenuItems({
       >
         <Tags size={14} />
         {t("viewAiTags")}
-      </a>
+      </Link>
       <ActionMenuItem
         icon={BookOpen}
         label={t("generateFolderSummaries")}

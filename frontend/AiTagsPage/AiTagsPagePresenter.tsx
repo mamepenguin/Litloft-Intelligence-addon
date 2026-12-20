@@ -65,13 +65,17 @@ export interface AiTagsPagePresenterProps {
   drive: string;
   basePath: string;
   tagList: SuggestedTagIndexResponse | null;
+  totalTags: number | null;
   tagListLoading: boolean;
   tagListError: TagListError;
   searchInput: string;
+  searchQuery: string;
   onSearchInputChange: (value: string) => void;
   onRetryTags: () => void;
   selectedTag: string;
   onSelectTag: (tag: string) => void;
+  onClearTag: () => void;
+  isWide: boolean;
   tagFiles: SuggestedTagFileIdsResponse | null;
   tagFilesLoading: boolean;
   tagFilesError: TagListError;
@@ -189,7 +193,7 @@ function AiTagCard({
           </span>
         )}
       </div>
-      <div className="flex flex-col gap-1 p-3">
+      <div className="flex flex-1 flex-col gap-1 p-3">
         <div className="line-clamp-2 text-base font-medium leading-[1.4] text-text-primary">
           {file.title}
         </div>
@@ -217,7 +221,7 @@ function AiTagCard({
             </Button>
           </div>
         )}
-        <div className="mt-2 flex gap-2">
+        <div className="mt-auto flex gap-2 pt-2">
           <Button
             variant="secondary"
             disabled={locked}
@@ -331,13 +335,17 @@ export default function AiTagsPagePresenter({
   drive,
   basePath,
   tagList,
+  totalTags,
   tagListLoading,
   tagListError,
   searchInput,
+  searchQuery,
   onSearchInputChange,
   onRetryTags,
   selectedTag,
   onSelectTag,
+  onClearTag,
+  isWide,
   tagFiles,
   tagFilesLoading,
   tagFilesError,
@@ -376,8 +384,6 @@ export default function AiTagsPagePresenter({
 
   const off =
     tagList?.available === false || tagFiles?.available === false;
-  const totalTags =
-    tagList && tagList.available ? tagList.total_tags : null;
   const sortedTags =
     tagList && tagList.available
       ? [...tagList.tags].sort(
@@ -452,6 +458,7 @@ export default function AiTagsPagePresenter({
   }
 
   const filesPane = (() => {
+    if (!selectedTag) return null;
     if (tagFilesError === "locked") {
       return (
         <StatePanel
@@ -480,7 +487,7 @@ export default function AiTagsPagePresenter({
         <StatePanel
           icon={<AlertCircle size={22} strokeWidth={1.8} className="text-danger" aria-hidden="true" />}
           title={t("stateLoadErrorTitle")}
-          body={t("stateLoadErrorBody")}
+          body={t("stateFilesLoadErrorBody")}
           action={
             <Button variant="secondary" onClick={onRetryTagFiles}>
               {t("retry")}
@@ -521,7 +528,7 @@ export default function AiTagsPagePresenter({
             role="alert"
             className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/20 bg-danger/10 px-3 py-2 text-sm text-danger"
           >
-            <span>{t("stateLoadErrorBody")}</span>
+            <span>{t("stateFilesLoadErrorBody")}</span>
             <Button variant="secondary" size="sm" onClick={onRetryTagFiles}>
               {t("retry")}
             </Button>
@@ -538,6 +545,17 @@ export default function AiTagsPagePresenter({
         )}
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex min-w-0 items-center gap-3">
+            {!isWide && (
+              <button
+                type="button"
+                onClick={onClearTag}
+                disabled={running !== null}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl px-2 py-1 text-sm font-medium text-text-muted transition-colors enabled:hover:bg-bg-elevated enabled:hover:text-text-primary disabled:cursor-not-allowed disabled:text-warm-silver pointer-coarse:min-h-11 sm:hidden"
+              >
+                <ChevronLeft size={16} aria-hidden="true" />
+                {t("backToTagList")}
+              </button>
+            )}
             <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-dashed border-accent-amber bg-accent-amber/8 px-2.5 py-0.5 text-[15px] font-medium leading-[1.5] text-accent-amber">
               <Sparkles size={12} className="shrink-0" aria-hidden="true" />
               <span className="truncate">{selectedTag}</span>
@@ -771,6 +789,14 @@ export default function AiTagsPagePresenter({
                     })}
                   </p>
                 )}
+                {!tagListLoading &&
+                  tagListError === null &&
+                  sortedTags.length === 0 &&
+                  searchQuery.trim() !== "" && (
+                    <p className="text-sm leading-[1.5] text-text-muted">
+                      {t("noTagMatches")}
+                    </p>
+                  )}
               </>
             )}
           </aside>
