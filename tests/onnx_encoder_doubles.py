@@ -488,6 +488,30 @@ def _snapshot_module(mod) -> dict:
     return snap
 
 
+_PLAIN = (bool, int, float, str, bytes, tuple, frozenset, type(None))
+
+
+def _use_fresh_import_values(mod, snap: dict) -> None:
+    """Make the state a restart returns to the one a fresh import of the module has.
+
+    Earlier tests in the same run start the service, which leaves per-process records in
+    the module globals; snapshotting those as they stand would carry them into every test.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(f"{mod.__name__}__fresh", mod.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    for key, value in vars(fresh).items():
+        if key.startswith("__") or key not in snap:
+            continue
+        current = snap[key][0]
+        if _is_container(value) and type(current) is type(value):
+            snap[key] = (current, type(value)(value))
+        elif isinstance(value, _PLAIN) and isinstance(current, _PLAIN):
+            snap[key] = (value, None)
+
+
 def _restore_module(mod, snap: dict) -> None:
     for key in list(vars(mod)):
         if key not in snap and not key.startswith("__"):
@@ -551,10 +575,8 @@ class World:
         self.snapshots = [_snapshot_module(m) for m in self.process_modules]
         embedder = self.process_modules[0]
         embedder.embed_query.cache_clear()
-        pristine = self.snapshots[0]
-        pristine["_model"] = (None, None)
-        pristine["_loaded"] = (False, None)
-        pristine["EMBEDDING_DIM"] = (384, None)
+        for mod, snap in zip(self.process_modules, self.snapshots):
+            _use_fresh_import_values(mod, snap)
 
     def restart_process(self) -> None:
         for mod, snap in zip(self.process_modules, self.snapshots):
