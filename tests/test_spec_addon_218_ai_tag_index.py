@@ -258,3 +258,10 @@ def test_reading_writes_nothing_anywhere(world, statements):  # noqa: F811
     assert world.core.writes() == []
     assert world.rows() == before_rows
     assert world.core.snapshot() == before_core
+
+
+def test_a_candidate_no_encoder_can_hold_is_not_a_tag():
+    from app.routers.suggested_tag_index import valid_tag
+
+    assert valid_tag("\ud800") is False
+    assert valid_tag("a\udfffb") is False

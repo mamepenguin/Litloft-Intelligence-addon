@@ -30,7 +30,7 @@ def valid_tag(tag: str) -> bool:
     """Whether saveFileTags accepts this tag name (letters, digits, _ and -; up to 30)."""
     # The frontend measures the limit in UTF-16 units (`String.length`), so a
     # character outside the basic plane counts twice there.
-    utf16_units = len(tag.encode("utf-16-le")) // 2
+    utf16_units = sum(2 if ord(char) > 0xFFFF else 1 for char in tag)
     return utf16_units <= _MAX_TAG_LEN and _TAG_RE.fullmatch(tag) is not None
 
 

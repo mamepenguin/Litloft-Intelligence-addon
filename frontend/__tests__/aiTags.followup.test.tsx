@@ -370,6 +370,37 @@ describe("SPEC-ADDON-219 and SPEC-ADDON-220: a save that ends after another tag 
   });
 });
 
+describe("SPEC-ADDON-220: the result of a run belongs to the tag it ran for", () => {
+  it("SPEC-ADDON-220: a run that ends after the route changed shows no result panel and no retry under the new tag", async () => {
+    setWidth(1024);
+    server.add("x1.md", ["beach", "sunset"]);
+    server.add("x3.md", ["beach", "sunset"]);
+    server.add("y1.md", ["sunset"]);
+    server.saveFailures.set("x3", () => new Error("disk full"));
+    setSearch("tag=beach");
+
+    await mountPage();
+    await waitFor(() => expect(approveButtons()).toHaveLength(2));
+    let release!: () => void;
+    server.saveGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fireEvent.click(approveAllButtons()[0]);
+    await waitFor(() => expect(openDialog()).not.toBeNull());
+    fireEvent.click(buttonsLabeled(CONFIRM, openDialog()!)[0]);
+    await waitFor(() => expect(server.inflight).toBeGreaterThan(0));
+
+    setSearch("tag=sunset");
+    release();
+    await waitFor(() => expect(bodyText()).not.toMatch(/承認中/));
+    await waitFor(() => expect(approveButtons().length).toBeGreaterThan(0));
+    await settle(120);
+
+    expect(bodyText()).not.toMatch(/追加しました|追加できませんでした/);
+    expect(buttonsLabeled(/やり直す/)).toHaveLength(0);
+  });
+});
+
 describe("SPEC-ADDON-218 finding 3: search with no match", () => {
   it("SPEC-ADDON-218 finding 3: says no tags match, keeps the server total and the chosen tag's files", async () => {
     setWidth(1024);

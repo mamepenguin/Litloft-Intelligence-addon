@@ -614,6 +614,7 @@ export default function AiTagsPageContainer() {
     );
     if (!isActive()) return;
     setRunning(null);
+    if (fold(selectedTagRef.current) !== fold(tag)) return;
     setResult({ applied, skipped, failed });
     if (failed.length > 0) {
       setCardErrors((prev) => {
