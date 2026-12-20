@@ -115,13 +115,6 @@ async function approveFile(
       reasonKey: "errorTagLimit",
     };
   }
-  if (file.tags.length >= MAX_TAGS) {
-    return {
-      kind: "failed",
-      fileName: file.filename,
-      reasonKey: "errorTagLimit",
-    };
-  }
   if (!isMarkdownFile(file) && tagsWouldDrop(file.tags)) {
     return {
       kind: "failed",
@@ -172,6 +165,7 @@ export default function AiTagsPageContainer() {
     pathname || `/drive/${encodeURIComponent(activeDrive)}/addons/intelligence/ai-tags`;
 
   const mountedRef = useRef(true);
+  const selectedTagRef = useRef(selectedTag);
   const runTokenRef = useRef(0);
   const tagsReqRef = useRef(0);
   const filesReqRef = useRef(0);
@@ -212,6 +206,10 @@ export default function AiTagsPageContainer() {
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState(false);
+
+  useEffect(() => {
+    selectedTagRef.current = selectedTag;
+  }, [selectedTag]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -402,7 +400,10 @@ export default function AiTagsPageContainer() {
   const heldIdSet = new Set(heldIds ?? []);
   const displayedFiles = files.filter((file) => heldIdSet.has(file.id));
 
-  function dropHeldId(fileId: string) {
+  // A save can end after another tag was chosen; the held ids then belong to
+  // that tag, and a file still pending there must stay.
+  function dropHeldId(tag: string, fileId: string) {
+    if (fold(selectedTagRef.current) !== fold(tag)) return;
     setHeldIds((prev) =>
       prev ? prev.filter((id) => id !== fileId) : prev,
     );
@@ -468,7 +469,7 @@ export default function AiTagsPageContainer() {
         [file.id]: { action: "approve", reasonKey: outcome.reasonKey },
       }));
     } else {
-      dropHeldId(file.id);
+      dropHeldId(selectedTag, file.id);
       dropFileFromTagRow(selectedTag);
     }
     setBusyIds((prev) => {
@@ -492,7 +493,7 @@ export default function AiTagsPageContainer() {
     try {
       await dismissSuggestedTag(file.id, selectedTag, activeDrive);
       if (!mountedRef.current) return;
-      dropHeldId(file.id);
+      dropHeldId(selectedTag, file.id);
       dropFileFromTagRow(selectedTag);
     } catch {
       if (!mountedRef.current) return;
@@ -598,7 +599,7 @@ export default function AiTagsPageContainer() {
           });
         }
         if (outcome.kind !== "failed") {
-          dropHeldId(id);
+          dropHeldId(tag, id);
           dropFileFromTagRow(tag);
         }
         setRunning((prev) =>

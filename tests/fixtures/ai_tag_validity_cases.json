@@ -10,5 +10,7 @@
   {"name": "a slash", "tag": "a/b", "valid": false},
   {"name": "a leading hash", "tag": "#tag", "valid": false},
   {"name": "a trailing dot", "tag": "tag.", "valid": false},
-  {"name": "the empty string", "tag": "", "valid": false}
+  {"name": "the empty string", "tag": "", "valid": false},
+  {"name": "fifteen characters outside the basic plane fit the 30-unit limit", "tag": "𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷", "valid": true},
+  {"name": "sixteen characters outside the basic plane are 32 units and over the limit", "tag": "𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷", "valid": false}
 ]

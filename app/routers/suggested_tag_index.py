@@ -28,7 +28,10 @@ _MAX_FILE_IDS = 10_000
 
 def valid_tag(tag: str) -> bool:
     """Whether saveFileTags accepts this tag name (letters, digits, _ and -; up to 30)."""
-    return len(tag) <= _MAX_TAG_LEN and _TAG_RE.fullmatch(tag) is not None
+    # The frontend measures the limit in UTF-16 units (`String.length`), so a
+    # character outside the basic plane counts twice there.
+    utf16_units = len(tag.encode("utf-16-le")) // 2
+    return utf16_units <= _MAX_TAG_LEN and _TAG_RE.fullmatch(tag) is not None
 
 
 class DismissSuggestedTagRequest(BaseModel):

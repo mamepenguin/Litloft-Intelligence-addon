@@ -311,6 +311,65 @@ describe("SPEC-ADDON-219 finding 2: tag column and header follow card removals",
   });
 });
 
+describe("SPEC-ADDON-219 and SPEC-ADDON-220: a save that ends after another tag was chosen", () => {
+  function holdSaves(): () => void {
+    let release!: () => void;
+    server.saveGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return release;
+  }
+
+  it("SPEC-ADDON-219: an Approve that finishes after another tag was chosen leaves that tag's cards alone", async () => {
+    setWidth(1024);
+    server.add("x1.md", ["beach", "sunset"]);
+    server.add("y1.md", ["sunset"]);
+    setSearch("tag=beach");
+
+    await mountPage();
+    await waitFor(() => expect(hasCard("x1.md")).toBe(true));
+    const release = holdSaves();
+    approveOn("x1.md");
+    await waitFor(() => expect(server.inflight).toBeGreaterThan(0));
+
+    fireEvent.click(tagRow("sunset")!);
+    await waitFor(() => expect(approveButtons()).toHaveLength(2));
+    expect(hasCard("x1.md")).toBe(true);
+
+    release();
+    await settle();
+    expect(hasCard("x1.md")).toBe(true);
+    expect(hasCard("y1.md")).toBe(true);
+    expect(approveButtons()).toHaveLength(2);
+  });
+
+  it("SPEC-ADDON-220: an Approve all still running when the route changes leaves the new tag's cards alone", async () => {
+    setWidth(1024);
+    server.add("x1.md", ["beach", "sunset"]);
+    server.add("x2.md", ["beach", "sunset"]);
+    server.add("y1.md", ["sunset"]);
+    setSearch("tag=beach");
+
+    await mountPage();
+    await waitFor(() => expect(approveButtons()).toHaveLength(2));
+    const release = holdSaves();
+    fireEvent.click(approveAllButtons()[0]);
+    await waitFor(() => expect(openDialog()).not.toBeNull());
+    fireEvent.click(buttonsLabeled(CONFIRM, openDialog()!)[0]);
+    await waitFor(() => expect(server.inflight).toBeGreaterThan(0));
+
+    setSearch("tag=sunset");
+
+    release();
+    await waitFor(() => expect(bodyText()).not.toMatch(/承認中/));
+    await waitFor(() => expect(approveButtons().length).toBeGreaterThan(0));
+    await settle(120);
+    expect(approveButtons()).toHaveLength(3);
+    expect(hasCard("x1.md")).toBe(true);
+    expect(hasCard("x2.md")).toBe(true);
+  });
+});
+
 describe("SPEC-ADDON-218 finding 3: search with no match", () => {
   it("SPEC-ADDON-218 finding 3: says no tags match, keeps the server total and the chosen tag's files", async () => {
     setWidth(1024);
