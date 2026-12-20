@@ -543,7 +543,7 @@ export default function AiTagsPagePresenter({
             {t("loadingFiles")}
           </div>
         )}
-        <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="mb-4 flex flex-col gap-3 sm:min-h-11 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex min-w-0 items-center gap-3">
             {!isWide && (
               <button
@@ -645,7 +645,7 @@ export default function AiTagsPagePresenter({
           </div>
         ) : null}
         {totalPages > 1 && (
-          <div className="mt-4 flex items-center justify-center gap-4">
+          <div className="mt-2 flex items-center justify-center gap-4">
             <Button
               variant="secondary"
               disabled={page <= 1 || running !== null}
