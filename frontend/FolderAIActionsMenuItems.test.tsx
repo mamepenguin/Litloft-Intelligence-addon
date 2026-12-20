@@ -230,12 +230,15 @@ describe("the folder AI actions", () => {
   ] as const;
 
   it("asks about every row, not two of three", () => {
-    // The population, stated separately: three rows are drawn and three
-    // are listed here, so "they all ask" cannot be true of a short list.
+    // The population, stated separately: three asking rows are drawn and
+    // three are listed here, alongside the AI tags link.
     const { container } = render(<FolderAIActionsMenuItems {...PROPS} />);
-    expect(container.querySelectorAll('[role="menuitem"]')).toHaveLength(ROWS.length);
+    const rows = [...container.querySelectorAll('[role="menuitem"]')];
+    expect(rows).toHaveLength(ROWS.length + 1);
     expect(ROWS.map(([row]) => row)).toEqual(
-      [...container.querySelectorAll('[role="menuitem"]')].map((b) => b.textContent),
+      rows
+        .filter((b) => b.textContent !== "viewAiTags")
+        .map((b) => b.textContent),
     );
   });
 
