@@ -207,6 +207,22 @@ export default function AiTagsPageContainer() {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState(false);
 
+  // The cards, held ids and run result belong to the tag they were loaded for;
+  // dropping them in the render that sees another tag leaves no frame in which
+  // an action on an old card would read the new tag.
+  const [loadedTag, setLoadedTag] = useState(selectedTag);
+  if (loadedTag !== selectedTag) {
+    setLoadedTag(selectedTag);
+    setTagFiles(null);
+    setTagFilesError(null);
+    setTagFilesLoading(selectedTag !== "");
+    setHeldIds(null);
+    setFiles([]);
+    setPage(1);
+    setResult(null);
+    setCardErrors({});
+  }
+
   useEffect(() => {
     selectedTagRef.current = selectedTag;
   }, [selectedTag]);

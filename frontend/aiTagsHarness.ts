@@ -93,6 +93,8 @@ export class Server {
 
   /** A gate every `saveFileTags` waits on, when a test wants to hold saves. */
   saveGate: Promise<void> | null = null;
+  /** A gate the ids request waits on, when a test wants to hold it. */
+  filesGate: Promise<void> | null = null;
   saveFailures = new Map<string, () => Error>();
   conflictOnce = new Map<string, string>();
   alwaysConflict = new Set<string>();
@@ -251,6 +253,9 @@ export function install(server: Server) {
       body: typeof raw === "string" ? JSON.parse(raw) : undefined,
     };
     server.calls.push(call);
+    if (server.filesGate && call.path.endsWith("/suggested-tag-index/files")) {
+      await server.filesGate;
+    }
     const { status, body } = server.respond(call);
     return new Response(JSON.stringify(body), {
       status,

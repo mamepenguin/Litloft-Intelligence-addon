@@ -401,6 +401,33 @@ describe("SPEC-ADDON-220: the result of a run belongs to the tag it ran for", ()
   });
 });
 
+describe("SPEC-ADDON-219 and SPEC-ADDON-220: choosing another tag", () => {
+  it("SPEC-ADDON-219: the previous tag's cards and result are gone at once, so no action can write the new tag onto them", async () => {
+    setWidth(1024);
+    server.add("x1.md", ["beach"]);
+    server.add("y1.md", ["sunset"]);
+    server.add("y2.md", ["sunset"]);
+    setSearch("tag=beach");
+
+    await mountPage();
+    await waitFor(() => expect(hasCard("x1.md")).toBe(true));
+    let release!: () => void;
+    server.filesGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    fireEvent.click(tagRow("sunset")!);
+    await settle();
+
+    expect(hasCard("x1.md")).toBe(false);
+    expect(approveAllButtons()).toHaveLength(0);
+
+    release();
+    await waitFor(() => expect(approveButtons()).toHaveLength(2));
+    expect(tagsMock.saveFileTags).not.toHaveBeenCalled();
+  });
+});
+
 describe("SPEC-ADDON-218 finding 3: search with no match", () => {
   it("SPEC-ADDON-218 finding 3: says no tags match, keeps the server total and the chosen tag's files", async () => {
     setWidth(1024);
