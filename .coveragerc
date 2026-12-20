@@ -37,3 +37,5 @@ omit =
     app/evals/*
     app/evals_citations/*
     app/evals_transcription/*
+    app/encoders/build.py
+    app/encoders/_real.py

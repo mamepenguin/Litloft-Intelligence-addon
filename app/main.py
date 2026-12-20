@@ -18,6 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app import dependencies
+import app.config as config
 from app.config import settings
 from app.database import init_litloft_db, init_search_db
 from app.indexer import IndexManager
@@ -116,6 +117,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             "Litloft database not found at %s. "
             "Service will start but indexing will be unavailable until DB is accessible.",
             settings.litloft_db_path,
+        )
+
+    onnx_task: asyncio.Task | None = None
+    if config.settings.models.onnx_encoders:
+        from app.encoders import runner as onnx_runner
+
+        onnx_task = asyncio.create_task(
+            onnx_runner.run_startup(), name="onnx_encoder_build"
         )
 
     # Clean up orphaned data from potential crash during previous run
@@ -479,6 +488,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         retrieval_keywords_task.cancel()
         try:
             await retrieval_keywords_task
+        except asyncio.CancelledError:
+            pass
+    if onnx_task is not None:
+        onnx_task.cancel()
+        try:
+            await onnx_task
         except asyncio.CancelledError:
             pass
     change_frame_move_task.cancel()

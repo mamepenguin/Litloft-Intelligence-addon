@@ -85,10 +85,13 @@ EXCLUDED_TREES = (
 )
 
 # Files on disk that the report is right not to contain, declared by name with a
-# reason. Empty here, measured: outside the excluded trees, the walk and the
-# report agree at 117 files. Adding an entry is a claim that coverage.py is
-# correct to omit that file — it is not a way to silence a disagreement.
-NOT_MEASURED: list[str] = []
+# reason. `_real.py` holds the session and tokenizer constructors and `build.py` is
+# the build child the runtime image runs; the test image has none of their libraries
+# and the owner approved omitting them from the floor.
+NOT_MEASURED: list[str] = [
+    "app/encoders/_real.py",
+    "app/encoders/build.py",
+]
 
 
 def production_sources(root: Path, prefix: str) -> set[str]:
