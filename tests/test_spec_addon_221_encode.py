@@ -679,3 +679,27 @@ def test_spec_addon_221_i3b_concurrent_calls_of_different_lengths_return_what_on
     assert ruri.tokenizers.late_or_padding_calls == []
     assert len(ruri.tokenizers.truncation_calls) == 1
     assert len(ruri.ort.created) == 1
+
+
+def test_spec_addon_221_item12_a_call_that_chose_torch_before_the_switch_does_not_load_torch_after_it(world):  # noqa: F811
+    world.configure(model=RURI_30M)
+    world.add_hf_model(RURI_30M)
+    world.write_artifact(RURI_30M)
+    embedder = world.embedder()
+
+    real = embedder._get_onnx_encoder
+    calls = []
+
+    def stale_first_look(model_name):
+        calls.append(model_name)
+        if len(calls) == 1:
+            embedder.mark_onnx_ready(model_name)
+            return None
+        return real(model_name)
+
+    world.monkeypatch.setattr(embedder, "_get_onnx_encoder", stale_first_look)
+
+    embedder.embed_texts(["a"])
+
+    assert FakeTorchModel.constructed == []
+    assert len(world.ort.created) == 1

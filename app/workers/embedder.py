@@ -169,11 +169,25 @@ def _get_onnx_encoder(model_name: str):
         return (session, tokenizer, meta)
 
 
+def _onnx_artifact_taken_over() -> bool:
+    """True when the artifact became ready after the caller chose torch.
+
+    The caller then asks the ONNX path again, so a switch that dropped the torch
+    model is not undone by a call that decided before it.
+    """
+    import app.config as config
+
+    if not config.settings.models.onnx_encoders:
+        return False
+    return _encoder_state.get(config.settings.models.text_embedding) in ("ready", "onnx")
+
+
 def _ensure_loaded() -> object:
     """Lazy-load the text embedding model on first use.
 
     Returns:
-        SentenceTransformer model instance.
+        SentenceTransformer model instance, or None when the ONNX artifact
+        became ready while the caller was choosing the torch path.
 
     Raises:
         RuntimeError: If model loading fails.
@@ -186,6 +200,8 @@ def _ensure_loaded() -> object:
     with _encoder_lock:
         if _loaded and _model is not None:
             return _model
+        if _onnx_artifact_taken_over():
+            return None
 
         with _lock:
             if _loaded and _model is not None:
@@ -254,6 +270,8 @@ def embed_texts(texts: list[str]) -> np.ndarray:
         return np.empty((0, EMBEDDING_DIM), dtype=np.float32)
 
     model = _ensure_loaded()
+    if model is None:
+        return embed_texts(texts)
     embeddings = model.encode(
         texts,
         normalize_embeddings=True,

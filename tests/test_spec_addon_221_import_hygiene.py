@@ -4,6 +4,7 @@ library at import time, and the build child accepts only the part this phase bui
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -68,9 +69,16 @@ def test_spec_addon_221_importing_the_server_side_modules_loads_no_heavy_library
 def test_spec_addon_221_the_build_child_refuses_a_part_this_phase_does_not_build(tmp_path, part):
     out = tmp_path / ".tmp-x-1"
     refused_out = tmp_path / ".tmp-y-1"
+    isolated = {
+        **os.environ,
+        "INTELLIGENCE_DATA_DIR": str(tmp_path / "data"),
+        "HOMEVAULT_DB_PATH": str(tmp_path / "hv.db"),
+        "HF_HUB_OFFLINE": "1",
+    }
     accepted = subprocess.run(
         [sys.executable, "-m", "app.encoders.build", "--part", "text", "--model", "cl-nagoya/ruri-v3-30m", "--out", str(out)],
         cwd=APP.parent,
+        env=isolated,
         capture_output=True,
         text=True,
         timeout=120,

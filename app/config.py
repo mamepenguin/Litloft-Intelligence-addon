@@ -49,9 +49,8 @@ class ModelConfig:
         if isinstance(value, bool):
             return
         if isinstance(value, str):
-            lowered = value.lower()
-            if lowered in ("true", "false"):
-                object.__setattr__(self, "onnx_encoders", lowered == "true")
+            if value in ("true", "false"):
+                object.__setattr__(self, "onnx_encoders", value == "true")
                 return
         logger.warning(
             "Invalid value for models.onnx_encoders: %r; using True",

@@ -55,7 +55,7 @@ def test_spec_addon_221_i9b_the_setting_is_on_when_it_is_not_written(tmp_path, m
     assert _warned(caplog) == []
 
 
-@pytest.mark.parametrize("yaml_value", ['"yes"', '"maybe"', '"0"', "5"])
+@pytest.mark.parametrize("yaml_value", ['"yes"', '"maybe"', '"0"', "5", '"True"', '"FALSE"', '"False"'])
 def test_spec_addon_221_i9b_any_other_value_is_on_with_a_warning(tmp_path, monkeypatch, caplog, yaml_value):
     caplog.set_level(logging.WARNING)
 
