@@ -50,6 +50,10 @@ RURI_30M = "cl-nagoya/ruri-v3-30m"
 RURI_130M = "cl-nagoya/ruri-v3-130m"
 RURI_310M = "cl-nagoya/ruri-v3-310m"
 DEFAULT_CLIP = "llm-jp/waon-siglip2-base-patch16-256"
+# The clip model ``World.configure`` installs unless a test names one: an open_clip id, which
+# no phase builds, so the 221 tests see ``models.clip`` skipped by name before and after the
+# SigLIP phase lands.
+UNSUPPORTED_CLIP = "openai/clip-vit-b-32"
 
 DIMS = {
     GRANITE_97M: 384,
@@ -593,7 +597,7 @@ class World:
         self.caplog.clear()
 
     # -- settings -----------------------------------------------------------------------
-    def configure(self, *, model: str = GRANITE_97M, clip: str = DEFAULT_CLIP, **models) -> None:
+    def configure(self, *, model: str = GRANITE_97M, clip: str = UNSUPPORTED_CLIP, **models) -> None:
         import app.config as config
 
         models = {"text_embedding": model, "clip": clip, **models}
