@@ -624,7 +624,11 @@ def check_idle_unload() -> None:
     idle_timeout = settings.memory.clip_image_idle_unload
     if idle_timeout <= 0:
         return
-    with _clip_image_encoder_lock:
+    # The tick runs on the event loop; a session or model load holds this lock
+    # for seconds, so a held lock skips the tick instead of stalling the loop.
+    if not _clip_image_encoder_lock.acquire(blocking=False):
+        return
+    try:
         if (
             _onnx_image_session is not None
             and _onnx_image_calls == 0
@@ -632,6 +636,8 @@ def check_idle_unload() -> None:
         ):
             _onnx_image_session = None
             logger.info("Releasing SigLIP vision session (idle timeout)")
+    finally:
+        _clip_image_encoder_lock.release()
     if _siglip_full_model is None:
         return
     if _siglip_image_calls > 0:

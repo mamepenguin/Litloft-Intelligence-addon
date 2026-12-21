@@ -17,7 +17,10 @@ def cosine(a, b) -> float:
     denominator = float(np.linalg.norm(left) * np.linalg.norm(right))
     if denominator == 0.0:
         return 0.0
-    return float(left @ right / denominator)
+    value = float(left @ right / denominator)
+    if not math.isfinite(value):
+        return -1.0
+    return value
 
 
 def lowest_cosine(left_vectors, right_vectors) -> float:
