@@ -8,6 +8,10 @@ httpx==0.28.1
 httpx2==2.16.2
 numpy==2.2.4
 onnxruntime==1.21.0
+# ONNX export in the build child (SPEC-ADDON-221): opset 17 through the
+# TorchScript exporter, as the measured build used.
+onnx==1.17.0
+ml_dtypes==0.5.1
 # Picture OCR (SPEC-ADDON-050). RapidOCR ships its PP-OCRv6 models in the
 # wheel, so nothing is downloaded when the engine first loads.
 rapidocr==3.10.0

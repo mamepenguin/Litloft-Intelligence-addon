@@ -422,6 +422,9 @@ models:
   #   cl-nagoya/ruri-v3-310m          — 1024d, ~1.2GB, max Japanese accuracy
   text_embedding: "ibm-granite/granite-embedding-97m-multilingual-r2"
 
+  # Build and use ONNX copies of the configured encoders (default true).
+  onnx_encoders: true
+
   # CLIP model for image/video frame analysis (transformers SigLIP2 or open_clip).
   # Recommended:
   #   llm-jp/waon-siglip2-base-patch16-256 — 768d, JP+multilingual, transformers backend

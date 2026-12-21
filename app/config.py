@@ -42,6 +42,21 @@ class ModelConfig:
     blip_num_beams: int = 1  # beam search width (1 = greedy, higher = better quality but slower)
     text_query_prefix: str = ""
     text_passage_prefix: str = ""
+    onnx_encoders: bool = True
+
+    def __post_init__(self) -> None:
+        value = self.onnx_encoders
+        if isinstance(value, bool):
+            return
+        if isinstance(value, str):
+            if value in ("true", "false"):
+                object.__setattr__(self, "onnx_encoders", value == "true")
+                return
+        logger.warning(
+            "Invalid value for models.onnx_encoders: %r; using True",
+            value,
+        )
+        object.__setattr__(self, "onnx_encoders", True)
 
 
 @dataclass(frozen=True)
