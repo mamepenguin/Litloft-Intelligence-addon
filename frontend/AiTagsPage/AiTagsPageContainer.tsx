@@ -9,6 +9,7 @@ import { extractValidTags, TagEditRefusedError } from "@/lib/frontmatter";
 import type { FileItem } from "@/types";
 import {
   dismissSuggestedTag,
+  dismissSuggestedTagAll,
   getSuggestedTagFiles,
   getSuggestedTagIndex,
   LLMRequestError,
@@ -19,6 +20,7 @@ import AiTagsPagePresenter, {
   type ApproveAllResult,
   type CardError,
   type ConfirmState,
+  type DismissConfirmState,
   type RunProgress,
   type TagListError,
 } from "./AiTagsPagePresenter";
@@ -206,6 +208,21 @@ export default function AiTagsPageContainer() {
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState(false);
+  const [dismissFetchBusy, setDismissFetchBusy] = useState(false);
+  const [dismissConfirm, setDismissConfirm] =
+    useState<DismissConfirmState | null>(null);
+  const [dismissing, setDismissing] = useState<string | null>(null);
+  const [dismissResult, setDismissResult] = useState<number | null>(null);
+  const [dismissFetchError, setDismissFetchError] = useState(false);
+  const [dismissRequestError, setDismissRequestError] = useState(false);
+
+  const bulkLocked =
+    confirmBusy ||
+    confirm !== null ||
+    running !== null ||
+    dismissFetchBusy ||
+    dismissConfirm !== null ||
+    dismissing !== null;
 
   // The cards, held ids and run result belong to the tag they were loaded for;
   // dropping them in the render that sees another tag leaves no frame in which
@@ -221,6 +238,10 @@ export default function AiTagsPageContainer() {
     setPage(1);
     setResult(null);
     setCardErrors({});
+    setDismissConfirm(null);
+    setDismissResult(null);
+    setDismissFetchError(false);
+    setDismissRequestError(false);
   }
 
   useEffect(() => {
@@ -470,7 +491,7 @@ export default function AiTagsPageContainer() {
     if (
       !activeDrive ||
       !selectedTag ||
-      running !== null ||
+      bulkLocked ||
       busyIds.has(file.id)
     ) {
       return;
@@ -499,7 +520,7 @@ export default function AiTagsPageContainer() {
     if (
       !activeDrive ||
       !selectedTag ||
-      running !== null ||
+      bulkLocked ||
       busyIds.has(file.id)
     ) {
       return;
@@ -541,8 +562,8 @@ export default function AiTagsPageContainer() {
     if (
       !activeDrive ||
       !selectedTag ||
-      running !== null ||
-      confirmBusy
+      bulkLocked ||
+      busyIds.size > 0
     ) {
       return;
     }
@@ -653,22 +674,104 @@ export default function AiTagsPageContainer() {
     void runApproveAll(tag, fileIds);
   }
 
+  async function handleDismissAll() {
+    if (
+      !activeDrive ||
+      !selectedTag ||
+      bulkLocked ||
+      busyIds.size > 0
+    ) {
+      return;
+    }
+    const tag = selectedTag;
+    setDismissFetchBusy(true);
+    setDismissFetchError(false);
+    setDismissRequestError(false);
+    setDismissResult(null);
+    try {
+      const res = await getSuggestedTagFiles(activeDrive, tag);
+      if (!mountedRef.current) return;
+      if (fold(selectedTagRef.current) !== fold(tag)) return;
+      if (!res.available) {
+        setTagFiles(res);
+        setHeldIds(null);
+        return;
+      }
+      if (res.file_ids.length === 0) {
+        setTagFiles(res);
+        setHeldIds([]);
+        setFiles([]);
+        return;
+      }
+      setDismissConfirm({
+        tag,
+        fileIds: res.file_ids,
+        total: res.total,
+      });
+    } catch {
+      if (mountedRef.current && fold(selectedTagRef.current) === fold(tag)) {
+        setDismissFetchError(true);
+      }
+    } finally {
+      if (mountedRef.current) setDismissFetchBusy(false);
+    }
+  }
+
+  async function runDismissAll(tag: string, ids: string[]) {
+    if (!activeDrive || ids.length === 0) return;
+    setDismissing(tag);
+    setDismissRequestError(false);
+    try {
+      const res = await dismissSuggestedTagAll(tag, ids, activeDrive);
+      if (!mountedRef.current) return;
+      setTagListReloadTick((value) => value + 1);
+      if (fold(selectedTagRef.current) !== fold(tag)) return;
+      setResult(null);
+      setCardErrors({});
+      setDismissResult(res.dismissed > 0 ? res.dismissed : null);
+      setTagFilesReloadTick((value) => value + 1);
+    } catch {
+      if (!mountedRef.current) return;
+      if (fold(selectedTagRef.current) !== fold(tag)) return;
+      setDismissRequestError(true);
+    } finally {
+      if (mountedRef.current) setDismissing(null);
+    }
+  }
+
+  function handleConfirmDismiss() {
+    if (!dismissConfirm) return;
+    const { tag, fileIds } = dismissConfirm;
+    setDismissConfirm(null);
+    void runDismissAll(tag, fileIds);
+  }
+
   function handleRetryFailed() {
-    if (!result || running !== null || !selectedTag) return;
+    if (!result || bulkLocked || !selectedTag) return;
     const ids = result.failed.map((item) => item.fileId);
     if (ids.length === 0) return;
     void runApproveAll(selectedTag, ids);
   }
 
   function handleSelectTag(tag: string) {
-    if (running !== null) return;
+    if (bulkLocked) return;
     if (fold(tag) === fold(selectedTag)) return;
     router.push(`${basePath}?tag=${encodeURIComponent(tag)}`);
   }
 
   function handleClearTag() {
-    if (running !== null) return;
+    if (bulkLocked) return;
     router.push(basePath);
+  }
+
+  function handlePrevPage() {
+    if (bulkLocked) return;
+    setPage((value) => Math.max(1, value - 1));
+  }
+
+  function handleNextPage() {
+    if (bulkLocked) return;
+    setPage((value) => Math.min(totalPages, value + 1));
   }
 
   return (
@@ -698,17 +801,22 @@ export default function AiTagsPageContainer() {
       onRetryListing={() => setListingReloadTick((value) => value + 1)}
       page={page}
       totalPages={totalPages}
-      onPrevPage={() => setPage((value) => Math.max(1, value - 1))}
-      onNextPage={() =>
-        setPage((value) => Math.min(totalPages, value + 1))
-      }
+      onPrevPage={handlePrevPage}
+      onNextPage={handleNextPage}
       running={running}
       result={result}
       cardErrors={cardErrors}
       busyIds={busyIds}
       confirmBusy={confirmBusy}
       confirmError={confirmError}
+      dismissFetchBusy={dismissFetchBusy}
+      dismissConfirm={dismissConfirm}
+      dismissing={dismissing !== null}
+      dismissResult={dismissResult}
+      dismissFetchError={dismissFetchError}
+      dismissRequestError={dismissRequestError}
       onApproveAll={() => void handleApproveAll()}
+      onDismissAll={() => void handleDismissAll()}
       onApprove={(file) => void handleApprove(file)}
       onDismiss={(file) => void handleDismiss(file)}
       onRetryCard={handleRetryCard}
@@ -716,6 +824,8 @@ export default function AiTagsPageContainer() {
       confirm={confirm}
       onCancelConfirm={() => setConfirm(null)}
       onConfirmApprove={handleConfirmApprove}
+      onCancelDismissConfirm={() => setDismissConfirm(null)}
+      onConfirmDismiss={handleConfirmDismiss}
     />
   );
 }

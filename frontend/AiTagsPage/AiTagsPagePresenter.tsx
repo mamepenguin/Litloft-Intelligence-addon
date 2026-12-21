@@ -61,6 +61,12 @@ export interface ConfirmState {
   total: number;
 }
 
+export interface DismissConfirmState {
+  tag: string;
+  fileIds: string[];
+  total: number;
+}
+
 export interface AiTagsPagePresenterProps {
   drive: string;
   basePath: string;
@@ -95,7 +101,14 @@ export interface AiTagsPagePresenterProps {
   busyIds: ReadonlySet<string>;
   confirmBusy: boolean;
   confirmError: boolean;
+  dismissFetchBusy: boolean;
+  dismissConfirm: DismissConfirmState | null;
+  dismissing: boolean;
+  dismissResult: number | null;
+  dismissFetchError: boolean;
+  dismissRequestError: boolean;
   onApproveAll: () => void;
+  onDismissAll: () => void;
   onApprove: (file: FileItem) => void;
   onDismiss: (file: FileItem) => void;
   onRetryCard: (file: FileItem) => void;
@@ -103,6 +116,8 @@ export interface AiTagsPagePresenterProps {
   confirm: ConfirmState | null;
   onCancelConfirm: () => void;
   onConfirmApprove: () => void;
+  onCancelDismissConfirm: () => void;
+  onConfirmDismiss: () => void;
 }
 
 const MAX_TAG_ROWS = 1000;
@@ -284,6 +299,65 @@ function ResultPanel({
   );
 }
 
+function DismissResultPanel({ count }: { count: number }) {
+  const t = useTranslations("aiTags");
+  return (
+    <div className="mb-4 flex items-center gap-2 rounded-xl border border-bg-border bg-bg-elevated px-3 py-2.5 text-sm leading-[1.4] text-text-primary">
+      <span>{t("dismissResult", { count: formatCount(count) })}</span>
+    </div>
+  );
+}
+
+function DismissConfirmDialog({
+  confirm,
+  onCancel,
+  onConfirm,
+}: {
+  confirm: DismissConfirmState;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const t = useTranslations("aiTags");
+  const count = confirm.fileIds.length;
+  const capped = confirm.total > count;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("dismissConfirmDialogLabel")}
+        className="flex w-full max-w-[440px] flex-col gap-4 rounded-2xl bg-bg-card p-6 shadow-lg"
+      >
+        <h2 className="text-lg font-bold leading-[1.4] text-text-primary">
+          {t("dismissConfirmTitle", {
+            tag: confirm.tag,
+            count: formatCount(count),
+          })}
+        </h2>
+        <p className="text-[15px] leading-[1.6] text-text-primary">
+          {t("dismissConfirmBody", { count: formatCount(count) })}
+        </p>
+        {capped && (
+          <p className="text-sm leading-[1.5] text-text-muted">
+            {t("confirmCapped", {
+              total: formatCount(confirm.total),
+              shown: formatCount(count),
+            })}
+          </p>
+        )}
+        <div className="flex justify-end gap-3">
+          <Button variant="secondary" onClick={onCancel}>
+            {t("cancel")}
+          </Button>
+          <Button variant="danger" onClick={onConfirm}>
+            {t("dismissConfirmAction", { count: formatCount(count) })}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ConfirmDialog({
   confirm,
   onCancel,
@@ -365,7 +439,14 @@ export default function AiTagsPagePresenter({
   busyIds,
   confirmBusy,
   confirmError,
+  dismissFetchBusy,
+  dismissConfirm,
+  dismissing,
+  dismissResult,
+  dismissFetchError,
+  dismissRequestError,
   onApproveAll,
+  onDismissAll,
   onApprove,
   onDismiss,
   onRetryCard,
@@ -373,8 +454,18 @@ export default function AiTagsPagePresenter({
   confirm,
   onCancelConfirm,
   onConfirmApprove,
+  onCancelDismissConfirm,
+  onConfirmDismiss,
 }: AiTagsPagePresenterProps) {
   const t = useTranslations("aiTags");
+  const bulkLocked =
+    confirmBusy ||
+    confirm !== null ||
+    running !== null ||
+    dismissFetchBusy ||
+    dismissConfirm !== null ||
+    dismissing;
+  const bulkActionsDisabled = bulkLocked || busyIds.size > 0;
   const driveHref = `/drive/${encodeURIComponent(drive)}`;
   const listHref = `${driveHref}/addons/intelligence/ai-tags`;
   const redirect = selectedTag
@@ -505,6 +596,9 @@ export default function AiTagsPagePresenter({
           {result && (
             <ResultPanel result={result} onRetryFailed={onRetryFailed} />
           )}
+          {dismissResult !== null && (
+            <DismissResultPanel count={dismissResult} />
+          )}
           <StatePanel
             icon={<Tag size={22} strokeWidth={1.8} className="text-text-primary" aria-hidden="true" />}
             title={t("stateNoFilesTitle")}
@@ -522,6 +616,9 @@ export default function AiTagsPagePresenter({
       <>
         {result && (
           <ResultPanel result={result} onRetryFailed={onRetryFailed} />
+        )}
+        {dismissResult !== null && (
+          <DismissResultPanel count={dismissResult} />
         )}
         {tagFilesError === "failed" && (
           <div
@@ -549,7 +646,7 @@ export default function AiTagsPagePresenter({
               <button
                 type="button"
                 onClick={onClearTag}
-                disabled={running !== null}
+                disabled={bulkLocked}
                 className="inline-flex shrink-0 items-center gap-1 rounded-xl px-2 py-1 text-sm font-medium text-text-muted transition-colors enabled:hover:bg-bg-elevated enabled:hover:text-text-primary disabled:cursor-not-allowed disabled:text-warm-silver pointer-coarse:min-h-11 sm:hidden"
               >
                 <ChevronLeft size={16} aria-hidden="true" />
@@ -564,36 +661,51 @@ export default function AiTagsPagePresenter({
               {t("filesCount", { count: formatCount(heldCount) })}
             </span>
           </div>
-          {running !== null ? (
-            <div className="flex min-w-0 flex-1 items-center gap-3 sm:min-w-[340px] sm:flex-none">
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-sand">
-                <div
-                  className="h-full bg-accent"
-                  style={{
-                    width: `${running.total > 0 ? Math.round((running.processed / running.total) * 100) : 0}%`,
-                  }}
-                />
-              </div>
-              <span className="shrink-0 text-sm font-medium tabular-nums leading-[1.4] text-text-primary">
-                {t("approving", {
-                  done: formatCount(running.processed),
-                  total: formatCount(running.total),
-                })}
-              </span>
-            </div>
-          ) : (
+          <div className="flex w-full flex-col-reverse gap-2 sm:w-auto sm:flex-row">
             <Button
-              variant="primary"
-              onClick={onApproveAll}
-              disabled={confirmBusy}
+              variant="secondary"
+              onClick={onDismissAll}
+              disabled={bulkActionsDisabled}
               className="w-full sm:w-auto"
             >
-              {confirmBusy && (
+              {(dismissFetchBusy || dismissing) && (
                 <Loader2 size={14} className="animate-spin" aria-hidden="true" />
               )}
-              {t("approveAll", { count: formatCount(heldCount) })}
+              {dismissing
+                ? t("dismissing")
+                : t("dismissAll", { count: formatCount(heldCount) })}
             </Button>
-          )}
+            {running !== null ? (
+              <div className="flex min-w-0 flex-1 items-center gap-3 sm:min-w-[340px] sm:flex-none">
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-sand">
+                  <div
+                    className="h-full bg-accent"
+                    style={{
+                      width: `${running.total > 0 ? Math.round((running.processed / running.total) * 100) : 0}%`,
+                    }}
+                  />
+                </div>
+                <span className="shrink-0 text-sm font-medium tabular-nums leading-[1.4] text-text-primary">
+                  {t("approving", {
+                    done: formatCount(running.processed),
+                    total: formatCount(running.total),
+                  })}
+                </span>
+              </div>
+            ) : (
+              <Button
+                variant="primary"
+                onClick={onApproveAll}
+                disabled={bulkActionsDisabled}
+                className="w-full sm:w-auto"
+              >
+                {confirmBusy && (
+                  <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                )}
+                {t("approveAll", { count: formatCount(heldCount) })}
+              </Button>
+            )}
+          </div>
         </div>
         {confirmError && (
           <div
@@ -602,6 +714,28 @@ export default function AiTagsPagePresenter({
           >
             <span>{t("approveAllFetchError")}</span>
             <Button variant="secondary" size="sm" onClick={onApproveAll}>
+              {t("retryAction")}
+            </Button>
+          </div>
+        )}
+        {dismissFetchError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/20 bg-danger/10 px-3 py-2 text-sm text-danger"
+          >
+            <span>{t("approveAllFetchError")}</span>
+            <Button variant="secondary" size="sm" onClick={onDismissAll}>
+              {t("retryAction")}
+            </Button>
+          </div>
+        )}
+        {dismissRequestError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/20 bg-danger/10 px-3 py-2 text-sm text-danger"
+          >
+            <span>{t("dismissFailed")}</span>
+            <Button variant="secondary" size="sm" onClick={onDismissAll}>
               {t("retryAction")}
             </Button>
           </div>
@@ -635,7 +769,7 @@ export default function AiTagsPagePresenter({
                 key={file.id}
                 file={file}
                 error={cardErrors[file.id]}
-                disabled={running !== null}
+                disabled={bulkLocked}
                 busy={busyIds.has(file.id)}
                 onApprove={() => onApprove(file)}
                 onDismiss={() => onDismiss(file)}
@@ -648,7 +782,7 @@ export default function AiTagsPagePresenter({
           <div className="mt-2 flex items-center justify-center gap-4">
             <Button
               variant="secondary"
-              disabled={page <= 1 || running !== null}
+              disabled={page <= 1 || bulkLocked}
               onClick={onPrevPage}
             >
               {t("prev")}
@@ -661,7 +795,7 @@ export default function AiTagsPagePresenter({
             </span>
             <Button
               variant="secondary"
-              disabled={page >= totalPages || running !== null}
+              disabled={page >= totalPages || bulkLocked}
               onClick={onNextPage}
             >
               {t("next")}
@@ -754,7 +888,7 @@ export default function AiTagsPagePresenter({
                       <button
                         key={row.tag}
                         type="button"
-                        disabled={running !== null}
+                        disabled={bulkLocked}
                         aria-pressed={selected}
                         onClick={() => onSelectTag(row.tag)}
                         className={`flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border px-3.5 text-left transition-colors disabled:cursor-not-allowed ${
@@ -767,7 +901,7 @@ export default function AiTagsPagePresenter({
                           className={`truncate text-[15px] leading-[1.5] ${
                             selected ? "font-semibold" : "font-normal"
                           } ${
-                            running !== null
+                            bulkLocked
                               ? "text-warm-silver"
                               : "text-text-primary"
                           }`}
@@ -815,6 +949,13 @@ export default function AiTagsPagePresenter({
           confirm={confirm}
           onCancel={onCancelConfirm}
           onConfirm={onConfirmApprove}
+        />
+      )}
+      {dismissConfirm && (
+        <DismissConfirmDialog
+          confirm={dismissConfirm}
+          onCancel={onCancelDismissConfirm}
+          onConfirm={onConfirmDismiss}
         />
       )}
     </PageFrame>
