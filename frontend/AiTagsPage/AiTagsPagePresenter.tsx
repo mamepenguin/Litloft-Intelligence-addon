@@ -666,7 +666,7 @@ export default function AiTagsPagePresenter({
               variant="secondary"
               onClick={onDismissAll}
               disabled={bulkActionsDisabled}
-              className="w-full sm:w-auto"
+              className="w-full whitespace-nowrap sm:w-auto sm:shrink-0"
             >
               {(dismissFetchBusy || dismissing) && (
                 <Loader2 size={14} className="animate-spin" aria-hidden="true" />
@@ -697,7 +697,7 @@ export default function AiTagsPagePresenter({
                 variant="primary"
                 onClick={onApproveAll}
                 disabled={bulkActionsDisabled}
-                className="w-full sm:w-auto"
+                className="w-full whitespace-nowrap sm:w-auto sm:shrink-0"
               >
                 {confirmBusy && (
                   <Loader2 size={14} className="animate-spin" aria-hidden="true" />
