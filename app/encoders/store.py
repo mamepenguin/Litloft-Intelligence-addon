@@ -37,6 +37,13 @@ TEXT_MODEL_POOLING: dict[str, str] = {
     "cl-nagoya/ruri-v3-310m": "mean",
 }
 
+SIGLIP_MODEL_DIMS: dict[str, int] = {
+    "llm-jp/waon-siglip2-base-patch16-256": 768,
+    "google/siglip2-base-patch16-256": 768,
+    "google/siglip2-base-patch16-384": 768,
+    "google/siglip2-base-patch16-224": 768,
+}
+
 LARGE_TEXT_MODELS = frozenset(
     {
         "ibm-granite/granite-embedding-311m-multilingual-r2",
@@ -69,6 +76,7 @@ _META_COMMON_KEYS = frozenset(
 )
 _META_KIND_KEYS = {
     "text": frozenset({"pooling", "normalize", "max_seq_length"}),
+    "siglip": frozenset({"max_length", "image_size", "resample", "mean", "std"}),
 }
 
 
@@ -201,7 +209,9 @@ def _current_versions() -> dict[str, Any]:
     return runner.library_versions()
 
 
-def _meta_dim(model: str) -> int | None:
+def _meta_dim(model: str, kind: str) -> int | None:
+    if kind == "siglip":
+        return SIGLIP_MODEL_DIMS.get(model)
     return TEXT_MODEL_DIMS.get(model)
 
 
@@ -225,7 +235,7 @@ def valid_meta(
         return None
     if meta.get("format") != FORMAT:
         return None
-    if meta.get("kind") != kind or kind not in ("text",):
+    if meta.get("kind") != kind or kind not in _META_KIND_KEYS:
         return None
     if meta.get("model") != model:
         return None
@@ -235,7 +245,7 @@ def valid_meta(
     current_machine = machine if machine is not None else platform.machine()
     if meta.get("machine") != current_machine:
         return None
-    expected_dim = _meta_dim(model)
+    expected_dim = _meta_dim(model, kind)
     if expected_dim is None or meta.get("dim") != expected_dim:
         return None
     snapshot = _cache_refs_snapshot(model)

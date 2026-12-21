@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 CHILD_TIMEOUT = 600
 OUTPUT_LINES_LOGGED = 200
+SIGLIP_PARTS = ("siglip-text", "siglip-vision")
+SIGLIP_FILES = ("text_body.onnx", "tokens.npy", "vision.onnx", "tokenizer.json")
 
 
 def now_iso() -> str:
@@ -348,6 +350,66 @@ def _install(
     )
 
 
+def _install_siglip(
+    model: str,
+    out_dir: Path,
+    directory: Path,
+    outcomes: dict[str, dict],
+    versions: dict,
+    root: Path,
+) -> None:
+    text_outcome = outcomes["siglip-text"]
+    vision_outcome = outcomes["siglip-vision"]
+    lowest = min(
+        float(outcome["lowest_cosine"]) for outcome in outcomes.values()
+    )
+    build_seconds = 0.0
+    for outcome in outcomes.values():
+        seconds = _number(outcome.get("seconds"))
+        if seconds is not None:
+            build_seconds += seconds
+    files = {}
+    for name in SIGLIP_FILES:
+        files[name] = (out_dir / name).stat().st_size
+    meta = {
+        "format": store.FORMAT,
+        "kind": "siglip",
+        "model": model,
+        "snapshot": text_outcome.get("snapshot")
+        or vision_outcome.get("snapshot", ""),
+        "onnxruntime": versions.get("onnxruntime"),
+        "machine": platform.machine(),
+        "files": files,
+        "dim": text_outcome.get("dim")
+        if text_outcome.get("dim") is not None
+        else vision_outcome.get("dim"),
+        "build_seconds": build_seconds,
+        "lowest_cosine": lowest,
+        "max_length": text_outcome.get("max_length"),
+        "image_size": vision_outcome.get("image_size"),
+        "resample": vision_outcome.get("resample"),
+        "mean": list(vision_outcome.get("mean") or []),
+        "std": list(vision_outcome.get("std") or []),
+    }
+    for part in SIGLIP_PARTS:
+        try:
+            (out_dir / f"part-{part}.json").unlink()
+        except FileNotFoundError:
+            pass
+    store.write_json_atomic(out_dir / "meta.json", meta)
+    os.replace(out_dir, directory)
+    store.delete_status(model, root)
+    from app.workers import clip
+
+    clip.mark_onnx_ready(model)
+    logger.info(
+        "ONNX encoder installed for %s: outcome=ok build_seconds=%s lowest_cosine=%s",
+        model,
+        build_seconds,
+        lowest,
+    )
+
+
 def _write_outcome_status(
     model: str,
     root: Path,
@@ -479,6 +541,126 @@ async def _process_text_model(model: str, root: Path, ctx: dict) -> None:
     _write_outcome_status(model, root, "failed", reason, lowest, attempts, versions)
 
 
+async def _process_siglip_model(model: str, root: Path, ctx: dict) -> None:
+    if model not in store.SIGLIP_MODEL_DIMS:
+        logger.info("ONNX encoder: unsupported model %s, skipping", model)
+        return
+
+    directory = store.artifact_dir(model, root)
+    if store.valid_meta(model, "siglip") is not None:
+        store.delete_status(model, root)
+        return
+
+    versions = library_versions()
+    previous = store.read_status(model, root)
+    usable_previous = None
+    base_attempts = 0
+    if previous is not None and store.status_versions_match(previous, versions):
+        state = previous.get("state")
+        attempts_value = previous.get("attempts")
+        attempts = (
+            attempts_value
+            if isinstance(attempts_value, int)
+            and not isinstance(attempts_value, bool)
+            else 0
+        )
+        if state == "rejected" or (
+            state in ("failed", "building") and attempts >= 3
+        ):
+            logger.warning(
+                "ONNX encoder for %s will not be retried (state=%s attempts=%s); "
+                "delete %s to try again",
+                model,
+                state,
+                attempts,
+                store.status_path(model, root),
+            )
+            return
+        if state in ("failed", "building"):
+            base_attempts = attempts
+            usable_previous = previous
+
+    failure = store.gate_failure(
+        model,
+        None,
+        free_disk=free_disk_bytes(root),
+        memory_available=memory_available_bytes(),
+    )
+    if failure is not None:
+        logger.warning(
+            "ONNX encoder build for %s skipped by the gate: %s", model, failure
+        )
+        return
+
+    store.remove_artifact_dir(directory)
+    attempts = base_attempts + 1
+    building = {
+        "state": "building",
+        "reason": "",
+        "lowest_cosine": None,
+        "started": now_iso(),
+        "attempts": attempts,
+        "versions": versions,
+    }
+    out_dir = root / f".tmp-{store.dir_name(model)}-{os.getpid()}"
+    ctx["model"] = model
+    ctx["root"] = root
+    ctx["out"] = out_dir
+    ctx["previous"] = usable_previous
+    ctx["proc"] = None
+    ctx["active"] = True
+    store.write_status(model, building, root)
+
+    outcomes: dict[str, dict] = {}
+    for part in SIGLIP_PARTS:
+        outcome = await _run_child(model, part, out_dir, ctx)
+        ctx["proc"] = None
+        outcomes[part] = outcome
+        kind = outcome.get("outcome")
+        if kind == "not_cached":
+            _remove_path(out_dir)
+            ctx["out"] = None
+            _restore_status(model, usable_previous, root)
+            ctx["active"] = False
+            logger.warning(
+                "ONNX encoder build for %s is not cached: %s",
+                model,
+                outcome.get("reason", ""),
+            )
+            return
+        lowest = _number(outcome.get("lowest_cosine"))
+        if (
+            kind == "ok"
+            and lowest is not None
+            and lowest >= probes.COSINE_THRESHOLD
+        ):
+            continue
+        _remove_path(out_dir)
+        ctx["out"] = None
+        ctx["active"] = False
+        if kind == "failed":
+            reason = str(outcome.get("reason") or "failed")
+            _write_outcome_status(
+                model, root, "failed", reason, lowest, attempts, versions
+            )
+            return
+        if kind in ("ok", "rejected"):
+            reason = _rejected_reason(outcome, outcome.get("lowest_cosine"))
+            _write_outcome_status(
+                model, root, "rejected", reason, lowest, attempts, versions
+            )
+            return
+        reason = f"unknown outcome {kind!r}: {outcome.get('reason', '')}"
+        _write_outcome_status(
+            model, root, "failed", reason, lowest, attempts, versions
+        )
+        return
+
+    _install_siglip(model, out_dir, directory, outcomes, versions, root)
+    ctx["out"] = None
+    ctx["active"] = False
+
+
 async def _cleanup_context(ctx: dict) -> None:
     proc = ctx.get("proc")
     if proc is not None:
@@ -520,7 +702,7 @@ async def run_startup() -> None:
 
         models = config.settings.models
         await _process_text_model(models.text_embedding, root, ctx)
-        logger.info("ONNX encoders: skipping models.clip (%s) in this phase", models.clip)
+        await _process_siglip_model(models.clip, root, ctx)
     except Exception:
         logger.exception("ONNX encoder build task failed")
     finally:

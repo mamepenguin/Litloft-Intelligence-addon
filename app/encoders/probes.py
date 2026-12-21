@@ -30,6 +30,13 @@ def lowest_cosine(left_vectors, right_vectors) -> float:
     return lowest
 
 
+def _token_count(encoding) -> int:
+    mask = getattr(encoding, "attention_mask", None)
+    if mask is not None:
+        return sum(1 for flag in mask if flag)
+    return len(encoding.ids)
+
+
 def text_probes(tokenizer=None, target_tokens: int = 2500) -> list[str]:
     items = [
         "猫が走っているシーン",
@@ -49,20 +56,48 @@ def text_probes(tokenizer=None, target_tokens: int = 2500) -> list[str]:
     if tokenizer is None:
         items.append(LONG_PROBE_SENTENCE)
         return items
-    sentence_tokens = len(tokenizer.encode(LONG_PROBE_SENTENCE).ids)
+    sentence_tokens = _token_count(tokenizer.encode(LONG_PROBE_SENTENCE))
     if sentence_tokens <= 0:
         items.append(LONG_PROBE_SENTENCE)
         return items
     repeats = max(1, math.ceil(target_tokens / sentence_tokens))
     text = LONG_PROBE_SENTENCE * repeats
-    tokens = len(tokenizer.encode(text).ids)
+    tokens = _token_count(tokenizer.encode(text))
     while tokens < target_tokens:
         repeats += 1
         grown = LONG_PROBE_SENTENCE * repeats
-        new_tokens = len(tokenizer.encode(grown).ids)
+        new_tokens = _token_count(tokenizer.encode(grown))
         if new_tokens <= tokens:
             break
         text = grown
         tokens = new_tokens
     items.append(text)
     return items
+
+
+def image_probes() -> dict[str, object]:
+    from PIL import Image
+
+    rng = np.random.default_rng(20261220)
+
+    def noise(*shape):
+        return rng.integers(0, 256, shape, dtype=np.uint8)
+
+    gradient = np.linspace(0, 255, 640, dtype=np.float32)[None, :, None] * np.ones(
+        (360, 1, 3), np.float32
+    )
+    rgb = np.clip(
+        gradient + rng.normal(0, 12, (360, 640, 3)), 0, 255
+    ).astype(np.uint8)
+    rgba = noise(100, 120, 4)
+    rgba[:, 60:, 3] = 0
+    return {
+        "rgb 640x360": Image.fromarray(rgb),
+        "rgba half transparent": Image.fromarray(rgba),
+        "palette": Image.fromarray(noise(100, 100, 3)).convert("P"),
+        "grayscale": Image.fromarray(noise(200, 300)),
+        "cmyk": Image.fromarray(noise(128, 128, 3)).convert("CMYK"),
+        "8x8": Image.fromarray(noise(8, 8, 3)),
+        "2000x50": Image.fromarray(noise(50, 2000, 3)),
+        "256x256": Image.fromarray(noise(256, 256, 3)),
+    }
