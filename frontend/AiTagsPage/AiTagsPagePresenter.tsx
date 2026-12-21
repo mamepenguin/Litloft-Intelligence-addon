@@ -724,7 +724,12 @@ export default function AiTagsPagePresenter({
             className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/20 bg-danger/10 px-3 py-2 text-sm text-danger"
           >
             <span>{t("approveAllFetchError")}</span>
-            <Button variant="secondary" size="sm" onClick={onDismissAll}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onDismissAll}
+              className="shrink-0 whitespace-nowrap"
+            >
               {t("retryAction")}
             </Button>
           </div>
@@ -735,7 +740,12 @@ export default function AiTagsPagePresenter({
             className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/20 bg-danger/10 px-3 py-2 text-sm text-danger"
           >
             <span>{t("dismissFailed")}</span>
-            <Button variant="secondary" size="sm" onClick={onDismissAll}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onDismissAll}
+              className="shrink-0 whitespace-nowrap"
+            >
               {t("retryAction")}
             </Button>
           </div>
