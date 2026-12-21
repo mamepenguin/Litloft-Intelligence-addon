@@ -640,8 +640,8 @@ export default function AiTagsPagePresenter({
             {t("loadingFiles")}
           </div>
         )}
-        <div className="mb-4 flex flex-col gap-3 sm:min-h-11 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 items-center gap-3">
+        <div className="mb-4 flex flex-col gap-3 sm:min-h-11 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="flex min-w-0 max-w-full items-center gap-3">
             {!isWide && (
               <button
                 type="button"
@@ -653,7 +653,7 @@ export default function AiTagsPagePresenter({
                 {t("backToTagList")}
               </button>
             )}
-            <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-dashed border-accent-amber bg-accent-amber/8 px-2.5 py-0.5 text-[15px] font-medium leading-[1.5] text-accent-amber">
+            <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-dashed border-accent-amber bg-accent-amber/8 px-2.5 py-0.5 text-[15px] font-medium leading-[1.5] text-accent-amber">
               <Sparkles size={12} className="shrink-0" aria-hidden="true" />
               <span className="truncate">{selectedTag}</span>
             </span>
@@ -661,7 +661,7 @@ export default function AiTagsPagePresenter({
               {t("filesCount", { count: formatCount(heldCount) })}
             </span>
           </div>
-          <div className="flex w-full flex-col-reverse gap-2 sm:w-auto sm:flex-row">
+          <div className="flex w-full flex-col-reverse gap-2 sm:ml-auto sm:w-auto sm:flex-row sm:flex-wrap sm:justify-end">
             <Button
               variant="secondary"
               onClick={onDismissAll}
