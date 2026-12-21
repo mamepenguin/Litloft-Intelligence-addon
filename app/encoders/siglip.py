@@ -44,17 +44,14 @@ def _token_ids(tokenizer, text: str, max_length: int) -> list[int]:
 
 
 def encode_text(session, tokenizer, table, meta: dict, text: str) -> np.ndarray:
+    # SigLIP 2 was trained on queries padded to 64 ids and attends to every
+    # position, pads included; hiding the pads changes the vector (cosine 0.44).
     max_length = int(meta["max_length"])
     ids = _token_ids(tokenizer, text, max_length)
     row = np.zeros(max_length, dtype=np.int64)
     row[: len(ids)] = ids
-    mask = np.zeros(max_length, dtype=np.int64)
-    mask[: len(ids)] = 1
     embeddings = np.asarray(table[row], dtype=np.float32)[None, :, :]
-    outputs = session.run(
-        None,
-        {"inputs_embeds": embeddings, "attention_mask": mask[None, :]},
-    )
+    outputs = session.run(None, {"inputs_embeds": embeddings})
     return normalize_vector(np.asarray(outputs[0], dtype=np.float32)[0])
 
 

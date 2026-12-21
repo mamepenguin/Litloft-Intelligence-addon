@@ -254,7 +254,6 @@ def _copy_siglip_tokenizer(processor, snapshot_dir: Path, out_dir: Path) -> None
 
 def _export_siglip_text_body(text_model, out_path: Path, dim: int, max_length: int) -> None:
     import torch
-    from transformers.modeling_attn_mask_utils import _prepare_4d_attention_mask
 
     class _TextBody(torch.nn.Module):
         def __init__(self, model):
@@ -266,14 +265,13 @@ def _export_siglip_text_body(text_model, out_path: Path, dim: int, max_length: i
             self.final_layer_norm = transformer.final_layer_norm
             self.head = transformer.head
 
-        def forward(self, inputs_embeds, attention_mask):
+        def forward(self, inputs_embeds):
             seq_length = inputs_embeds.shape[-2]
             position_ids = self.position_ids[:, :seq_length]
             hidden = inputs_embeds + self.position_embedding(position_ids)
-            mask = _prepare_4d_attention_mask(attention_mask, hidden.dtype)
             outputs = self.encoder(
                 inputs_embeds=hidden,
-                attention_mask=mask,
+                attention_mask=None,
                 return_dict=False,
             )
             last = self.final_layer_norm(outputs[0])
@@ -283,14 +281,12 @@ def _export_siglip_text_body(text_model, out_path: Path, dim: int, max_length: i
     wrapper = _TextBody(text_model)
     wrapper.eval()
     dummy_embeds = torch.zeros((1, max_length, dim), dtype=torch.float32)
-    dummy_mask = torch.ones((1, max_length), dtype=torch.long)
-    dummy_mask[0, max_length // 2 :] = 0
     with torch.no_grad():
         torch.onnx.export(
             wrapper,
-            (dummy_embeds, dummy_mask),
+            (dummy_embeds,),
             os.fspath(out_path),
-            input_names=["inputs_embeds", "attention_mask"],
+            input_names=["inputs_embeds"],
             output_names=["embedding"],
             opset_version=17,
             **_dynamo_kw(),
@@ -424,6 +420,7 @@ def _build_siglip_vision(model: str, out_dir: Path, cache_dir: Path) -> dict:
     if model not in store.SIGLIP_MODEL_DIMS:
         return result("failed", f"unsupported model {model}")
     try:
+        import numpy as np
         import torch
         from transformers import AutoProcessor, SiglipVisionModel
     except Exception as exc:
@@ -465,7 +462,7 @@ def _build_siglip_vision(model: str, out_dir: Path, cache_dir: Path) -> dict:
     lowest = 1.0
     failed_index = None
     for index, (_name, image) in enumerate(probes.image_probes().items()):
-        inputs = processor(images=image, return_tensors="pt")
+        inputs = processor(images=image.convert("RGB"), return_tensors="pt")
         with torch.no_grad():
             outputs = vision_model(
                 pixel_values=inputs["pixel_values"], return_dict=False
