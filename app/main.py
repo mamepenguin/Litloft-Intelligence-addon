@@ -439,6 +439,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     # Shutdown
+    from app.workers import blip
+
+    blip_manager = blip._manager
+    if blip_manager is not None:
+        await asyncio.to_thread(blip_manager.shutdown)
     await followup_worker.stop()
     idf_backfill_task.cancel()
     try:

@@ -302,7 +302,7 @@ class WorkerConfig:
 @dataclass(frozen=True)
 class MemoryConfig:
     whisper_idle_unload: int = 300
-    blip_idle_unload: int = 300  # seconds; 0 = never unload
+    blip_idle_unload: int = 300  # seconds idle before stopping the BLIP helper; 0 = never
     clip_concepts_idle_unload: int = 600  # seconds; 0 = never unload
     ocr_idle_unload: int = 300  # seconds; 0 = never unload
     clip_image_idle_unload: int = 600  # seconds; 0 = never unload
