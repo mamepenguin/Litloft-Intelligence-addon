@@ -33,6 +33,7 @@ from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from app import tfidf as tfidf_mod  # noqa: E402
+from app.database import _create_rejected_tags_table  # noqa: E402
 from app.models import Base, Embedding, IndexedFile, TranscriptChunk  # noqa: E402
 from app.workers import clip_concepts, tag_knn  # noqa: E402
 from tests import idf_backfill_api as backfill  # noqa: E402
@@ -55,6 +56,8 @@ class _Index:
             connect_args={"check_same_thread": False},
         )
         Base.metadata.create_all(self.engine)
+        with self.engine.begin() as conn:
+            _create_rejected_tags_table(conn)
         self._maker = sessionmaker(bind=self.engine, expire_on_commit=False)
         with self.engine.begin() as conn:
             conn.execute(text(
