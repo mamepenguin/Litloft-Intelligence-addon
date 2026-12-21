@@ -140,6 +140,21 @@ def _clean_vision_capability_cache():
     reset_vision_capability_cache()
 
 
+@pytest.fixture(autouse=True)
+def _reopen_blip_module():
+    """A lifespan that ended closes ``app.workers.blip`` for the process.
+
+    Without this a test that ran the lifespan leaves every later test that
+    captions through the default manager with ``None``, and the result then
+    depends on the order the files run in.
+    """
+    from app.workers import blip
+
+    blip.reset()
+    yield
+    blip.reset()
+
+
 @pytest.fixture()
 def use_llm(monkeypatch):
     """Make ``llm_routing.resolve`` hand out ``client`` (or ``result``).
