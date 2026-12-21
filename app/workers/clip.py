@@ -25,6 +25,8 @@ import httpx
 import numpy as np
 from PIL import Image
 
+from app.encoders import siglip as _siglip_encoder
+from app.encoders import store as _encoder_store
 from app.vec_partition import (
     FRAME_TABLE,
     float16_bytes,
@@ -70,6 +72,22 @@ _siglip_full_model: object | None = None   # AutoModel (vision+text) – indexin
 _siglip_full_loaded = False
 _siglip_full_last_used = 0.0
 _siglip_image_calls = 0
+
+# ONNX encoder state, per encoder and model, per process.
+_clip_text_encoder_lock = threading.Lock()
+_clip_image_encoder_lock = threading.Lock()
+_clip_text_encoder_state: dict[str, str] = {}
+_clip_image_encoder_state: dict[str, str] = {}
+_onnx_text_session: object | None = None
+_onnx_text_tokenizer: object | None = None
+_onnx_text_table: object | None = None
+_onnx_text_meta: dict | None = None
+_onnx_text_model: str | None = None
+_onnx_image_session: object | None = None
+_onnx_image_meta: dict | None = None
+_onnx_image_model: str | None = None
+_onnx_image_calls = 0
+_onnx_image_last_used = 0.0
 
 # Model name → embedding dimension mapping
 _CLIP_DIMS: dict[str, int] = {
@@ -242,82 +260,308 @@ def _detect_clip_dim_siglip(text_model: object) -> int:
         return _CLIP_DIMS.get(settings.models.clip, 768)
 
 
-def _ensure_siglip_text_loaded() -> tuple[object, object]:
+def _onnx_encoders_enabled() -> bool:
+    return bool(settings.models.onnx_encoders)
+
+
+def _text_encoder_taken_over(model_name: str) -> bool:
+    return _onnx_encoders_enabled() and _clip_text_encoder_state.get(
+        model_name
+    ) in ("ready", "onnx")
+
+
+def _image_encoder_taken_over(model_name: str) -> bool:
+    return _onnx_encoders_enabled() and _clip_image_encoder_state.get(
+        model_name
+    ) in ("ready", "onnx")
+
+
+def mark_onnx_ready(model_name: str) -> None:
+    """Record that the startup task installed a valid SigLIP directory."""
+    if _clip_text_encoder_state.get(model_name) not in ("onnx", "torch"):
+        _clip_text_encoder_state[model_name] = "ready"
+    if _clip_image_encoder_state.get(model_name) not in ("onnx", "torch"):
+        _clip_image_encoder_state[model_name] = "ready"
+
+
+def _ensure_siglip_processor_loaded() -> object:
+    global _siglip_processor
+    if _siglip_processor is not None:
+        return _siglip_processor
+    with _lock:
+        if _siglip_processor is not None:
+            return _siglip_processor
+        ml_imports.import_ml_libraries()
+        from transformers import AutoProcessor
+
+        model_name = settings.models.clip
+        cache_dir = str(settings.model_cache_dir)
+        _siglip_processor = AutoProcessor.from_pretrained(
+            model_name, cache_dir=cache_dir
+        )
+        return _siglip_processor
+
+
+def _get_onnx_text_encoder(model_name: str):
+    global _onnx_text_session, _onnx_text_tokenizer, _onnx_text_table
+    global _onnx_text_meta, _onnx_text_model, CLIP_DIM
+    global _siglip_text_model, _siglip_text_loaded
+
+    if not _onnx_encoders_enabled():
+        return None
+    state = _clip_text_encoder_state.get(model_name)
+    if state in ("not_ready", "torch"):
+        return None
+    if state == "onnx":
+        if _onnx_text_session is not None and _onnx_text_model == model_name:
+            return (
+                _onnx_text_session,
+                _onnx_text_tokenizer,
+                _onnx_text_table,
+                _onnx_text_meta,
+            )
+        return None
+
+    with _clip_text_encoder_lock:
+        state = _clip_text_encoder_state.get(model_name)
+        if state in ("not_ready", "torch"):
+            return None
+        if state == "onnx":
+            if _onnx_text_session is not None and _onnx_text_model == model_name:
+                return (
+                    _onnx_text_session,
+                    _onnx_text_tokenizer,
+                    _onnx_text_table,
+                    _onnx_text_meta,
+                )
+            return None
+        meta = None
+        if state is None:
+            meta = _encoder_store.valid_meta(model_name, "siglip")
+            if meta is None:
+                _clip_text_encoder_state[model_name] = "not_ready"
+                return None
+            _clip_text_encoder_state[model_name] = "ready"
+        elif state == "ready":
+            if _onnx_text_session is not None and _onnx_text_model == model_name:
+                _clip_text_encoder_state[model_name] = "onnx"
+                return (
+                    _onnx_text_session,
+                    _onnx_text_tokenizer,
+                    _onnx_text_table,
+                    _onnx_text_meta,
+                )
+            meta = _encoder_store.valid_meta(model_name, "siglip")
+            if meta is None:
+                _clip_text_encoder_state[model_name] = "not_ready"
+                return None
+        else:
+            return None
+        try:
+            session, tokenizer, table = _siglip_encoder.create_text_encoder(
+                _encoder_store.artifact_dir(model_name),
+                meta,
+            )
+        except Exception as exc:
+            _clip_text_encoder_state[model_name] = "torch"
+            logger.warning(
+                "CLIP text encoder could not create the ONNX session; "
+                "backend=torch: %s",
+                exc,
+            )
+            return None
+        _onnx_text_session = session
+        _onnx_text_tokenizer = tokenizer
+        _onnx_text_table = table
+        _onnx_text_meta = meta
+        _onnx_text_model = model_name
+        CLIP_DIM = int(meta["dim"])
+        _siglip_text_model = None
+        _siglip_text_loaded = False
+        _clip_text_encoder_state[model_name] = "onnx"
+        logger.info(
+            "CLIP text encoder switched to ONNX: backend=onnx "
+            "build_seconds=%s lowest_cosine=%s",
+            meta.get("build_seconds"),
+            meta.get("lowest_cosine"),
+        )
+        return (session, tokenizer, table, meta)
+
+
+def _ensure_onnx_image_session_locked(model_name: str):
+    global _onnx_image_session, _onnx_image_meta, _onnx_image_model
+    global _onnx_image_last_used, CLIP_DIM
+    global _siglip_full_model, _siglip_full_loaded
+
+    state = _clip_image_encoder_state.get(model_name)
+    if state in ("not_ready", "torch"):
+        return None
+    if state == "onnx":
+        if _onnx_image_session is None:
+            session = _siglip_encoder.create_image_encoder(
+                _encoder_store.artifact_dir(model_name)
+            )
+            _onnx_image_session = session
+            _onnx_image_last_used = time.monotonic()
+        return _onnx_image_session, _onnx_image_meta
+    meta = None
+    if state is None:
+        meta = _encoder_store.valid_meta(model_name, "siglip")
+        if meta is None:
+            _clip_image_encoder_state[model_name] = "not_ready"
+            return None
+        _clip_image_encoder_state[model_name] = "ready"
+        state = "ready"
+    if state != "ready":
+        return None
+    if _onnx_image_session is not None and _onnx_image_model == model_name:
+        _clip_image_encoder_state[model_name] = "onnx"
+        return _onnx_image_session, _onnx_image_meta
+    if meta is None:
+        meta = _encoder_store.valid_meta(model_name, "siglip")
+        if meta is None:
+            _clip_image_encoder_state[model_name] = "not_ready"
+            return None
+    try:
+        session = _siglip_encoder.create_image_encoder(
+            _encoder_store.artifact_dir(model_name)
+        )
+    except Exception as exc:
+        _clip_image_encoder_state[model_name] = "torch"
+        logger.warning(
+            "CLIP image encoder could not create the ONNX session; "
+            "backend=torch: %s",
+            exc,
+        )
+        return None
+    _onnx_image_session = session
+    _onnx_image_meta = meta
+    _onnx_image_model = model_name
+    _onnx_image_last_used = time.monotonic()
+    CLIP_DIM = int(meta["dim"])
+    _siglip_full_model = None
+    _siglip_full_loaded = False
+    _clip_image_encoder_state[model_name] = "onnx"
+    logger.info(
+        "CLIP image encoder switched to ONNX: backend=onnx "
+        "build_seconds=%s lowest_cosine=%s",
+        meta.get("build_seconds"),
+        meta.get("lowest_cosine"),
+    )
+    return session, meta
+
+
+def _acquire_onnx_image_encoder(model_name: str):
+    global _onnx_image_calls
+    if not _onnx_encoders_enabled():
+        return None
+    with _clip_image_encoder_lock:
+        got = _ensure_onnx_image_session_locked(model_name)
+        if got is None:
+            return None
+        _onnx_image_calls += 1
+        return got
+
+
+def _ensure_siglip_text_loaded():
     """Lazy-load SiglipTextModel + AutoProcessor (search path, stays resident).
 
     Returns:
-        (text_model, processor)
+        (text_model, processor), or None when the ONNX path took over.
     """
     global _siglip_text_model, _siglip_processor, _siglip_text_loaded, CLIP_DIM
 
+    model_name = settings.models.clip
     if _siglip_text_loaded and _siglip_text_model is not None:
         return _siglip_text_model, _siglip_processor
 
-    with _lock:
+    with _clip_text_encoder_lock:
         if _siglip_text_loaded and _siglip_text_model is not None:
             return _siglip_text_model, _siglip_processor
+        if _text_encoder_taken_over(model_name):
+            return None
+        with _lock:
+            if _siglip_text_loaded and _siglip_text_model is not None:
+                return _siglip_text_model, _siglip_processor
+            if _text_encoder_taken_over(model_name):
+                return None
+            ml_imports.import_ml_libraries()
+            from transformers import AutoProcessor, SiglipTextModel
 
-        ml_imports.import_ml_libraries()
-        from transformers import AutoProcessor, SiglipTextModel
+            model_name = settings.models.clip
+            cache_dir = str(settings.model_cache_dir)
+            logger.info("Loading SigLIP text encoder: %s", model_name)
 
-        model_name = settings.models.clip
-        cache_dir = str(settings.model_cache_dir)
-        logger.info("Loading SigLIP text encoder: %s", model_name)
+            if _siglip_processor is None:
+                _siglip_processor = AutoProcessor.from_pretrained(
+                    model_name, cache_dir=cache_dir
+                )
+            _siglip_text_model = SiglipTextModel.from_pretrained(
+                model_name, cache_dir=cache_dir
+            )
+            _siglip_text_model.eval()
 
-        _siglip_processor = AutoProcessor.from_pretrained(model_name, cache_dir=cache_dir)
-        _siglip_text_model = SiglipTextModel.from_pretrained(model_name, cache_dir=cache_dir)
-        _siglip_text_model.eval()
-
-        CLIP_DIM = _detect_clip_dim_siglip(_siglip_text_model)
-        _siglip_text_loaded = True
-        logger.info("SigLIP text encoder loaded (dim=%d)", CLIP_DIM)
-        return _siglip_text_model, _siglip_processor
+            CLIP_DIM = _detect_clip_dim_siglip(_siglip_text_model)
+            _siglip_text_loaded = True
+            logger.info("SigLIP text encoder loaded (dim=%d)", CLIP_DIM)
+            return _siglip_text_model, _siglip_processor
 
 
-def _ensure_siglip_full_loaded() -> tuple[object, object]:
+def _ensure_siglip_full_loaded():
     """Lazy-load full AutoModel for image encoding (indexing path only).
 
-    Ensures the text encoder + processor are loaded first so _siglip_processor
-    is always available when this returns.
+    Ensures the processor is loaded first so _siglip_processor is always
+    available when this returns.
 
     Returns:
-        (full_model, processor)
+        (full_model, processor), or None when the ONNX path took over.
     """
     global _siglip_full_model, _siglip_full_loaded
 
+    model_name = settings.models.clip
     if _siglip_full_loaded and _siglip_full_model is not None:
         return _siglip_full_model, _siglip_processor
-
-    # Ensure text model + processor are loaded BEFORE acquiring _lock.
-    # _ensure_siglip_text_loaded() also uses _lock internally; calling it
-    # inside the lock below would deadlock because threading.Lock is not
-    # re-entrant.
-    if not _siglip_text_loaded:
+    if not _text_encoder_taken_over(model_name) and not (
+        _siglip_text_loaded and _siglip_text_model is not None
+    ):
         _ensure_siglip_text_loaded()
 
-    with _lock:
+    with _clip_image_encoder_lock:
         if _siglip_full_loaded and _siglip_full_model is not None:
             return _siglip_full_model, _siglip_processor
+        if _image_encoder_taken_over(model_name):
+            return None
+        if _siglip_processor is None:
+            _ensure_siglip_processor_loaded()
+        with _lock:
+            if _siglip_full_loaded and _siglip_full_model is not None:
+                return _siglip_full_model, _siglip_processor
+            if _image_encoder_taken_over(model_name):
+                return None
+            from transformers import AutoModel
 
-        from transformers import AutoModel
+            model_name = settings.models.clip
+            cache_dir = str(settings.model_cache_dir)
+            logger.info("Loading SigLIP full model for indexing: %s", model_name)
 
-        model_name = settings.models.clip
-        cache_dir = str(settings.model_cache_dir)
-        logger.info("Loading SigLIP full model for indexing: %s", model_name)
-
-        _siglip_full_model = AutoModel.from_pretrained(model_name, cache_dir=cache_dir)
-        _siglip_full_model.eval()
-        _siglip_full_loaded = True
-        _siglip_full_last_used = time.monotonic()
-        logger.info("SigLIP full model loaded (vision + text)")
-        return _siglip_full_model, _siglip_processor
+            _siglip_full_model = AutoModel.from_pretrained(
+                model_name, cache_dir=cache_dir
+            )
+            _siglip_full_model.eval()
+            _siglip_full_loaded = True
+            _siglip_full_last_used = time.monotonic()
+            logger.info("SigLIP full model loaded (vision + text)")
+            return _siglip_full_model, _siglip_processor
 
 
 def _embed_text_siglip(text: str) -> np.ndarray:
     """Text embedding via SiglipTextModel (search path, no vision encoder needed)."""
     import torch
 
-    text_model, processor = _ensure_siglip_text_loaded()
+    loaded = _ensure_siglip_text_loaded()
+    if loaded is None:
+        return None
+    text_model, processor = loaded
     # max_length=64 is mandatory: omitting it silently disables padding and
     # produces near-random embeddings (nDCG ≈ 0.02 observed in eval).
     inputs = processor(
@@ -339,12 +583,28 @@ def _embed_image_siglip(image: Image.Image) -> np.ndarray:
     """Image embedding via full AutoModel (indexing path, vision encoder required)."""
     import torch
 
-    full_model, processor = _ensure_siglip_full_loaded()
+    loaded = _ensure_siglip_full_loaded()
+    if loaded is None:
+        return None
+    full_model, processor = loaded
     inputs = processor(images=image, return_tensors="pt")
     with torch.no_grad():
         feats = full_model.get_image_features(**inputs)
         feats = feats / feats.norm(dim=-1, keepdim=True)
     return feats.squeeze().cpu().numpy().astype(np.float32)
+
+
+def _embed_image_siglip_torch(image: Image.Image) -> np.ndarray:
+    global _siglip_image_calls, _siglip_full_last_used
+    with _lock:
+        _siglip_image_calls += 1
+        _siglip_full_last_used = time.monotonic()
+    try:
+        return _embed_image_siglip(image)
+    finally:
+        with _lock:
+            _siglip_image_calls -= 1
+            _siglip_full_last_used = time.monotonic()
 
 
 def unload_full_model() -> bool:
@@ -359,9 +619,26 @@ def unload_full_model() -> bool:
 
 
 def check_idle_unload() -> None:
-    """Release the SigLIP full model after ``memory.clip_image_idle_unload``."""
+    """Release the SigLIP vision tower after ``memory.clip_image_idle_unload``."""
+    global _onnx_image_session
     idle_timeout = settings.memory.clip_image_idle_unload
-    if idle_timeout <= 0 or _siglip_full_model is None:
+    if idle_timeout <= 0:
+        return
+    # The tick runs on the event loop; a session or model load holds this lock
+    # for seconds, so a held lock skips the tick instead of stalling the loop.
+    if not _clip_image_encoder_lock.acquire(blocking=False):
+        return
+    try:
+        if (
+            _onnx_image_session is not None
+            and _onnx_image_calls == 0
+            and time.monotonic() - _onnx_image_last_used > idle_timeout
+        ):
+            _onnx_image_session = None
+            logger.info("Releasing SigLIP vision session (idle timeout)")
+    finally:
+        _clip_image_encoder_lock.release()
+    if _siglip_full_model is None:
         return
     if _siglip_image_calls > 0:
         return
@@ -381,9 +658,18 @@ def load_image_model() -> None:
     Raises:
         Whatever the backend raises when the model cannot be loaded.
     """
-    if _is_siglip_model(settings.models.clip):
-        _ensure_siglip_full_loaded()
-        return
+    model_name = settings.models.clip
+    if _is_siglip_model(model_name):
+        for _ in range(2):
+            if _onnx_encoders_enabled():
+                with _clip_image_encoder_lock:
+                    got = _ensure_onnx_image_session_locked(model_name)
+                if got is not None:
+                    return
+            loaded = _ensure_siglip_full_loaded()
+            if loaded is not None:
+                return
+        raise RuntimeError("CLIP image encoder unavailable")
     _ensure_loaded()
 
 
@@ -396,17 +682,24 @@ def embed_image(image: Image.Image) -> np.ndarray:
     Returns:
         Normalized embedding vector of shape (CLIP_DIM,).
     """
-    if _is_siglip_model(settings.models.clip):
-        global _siglip_image_calls, _siglip_full_last_used
-        with _lock:
-            _siglip_image_calls += 1
-            _siglip_full_last_used = time.monotonic()
-        try:
-            return _embed_image_siglip(image)
-        finally:
-            with _lock:
-                _siglip_image_calls -= 1
-                _siglip_full_last_used = time.monotonic()
+    global _onnx_image_calls, _onnx_image_last_used
+    model_name = settings.models.clip
+    if _is_siglip_model(model_name):
+        for _ in range(2):
+            if _onnx_encoders_enabled():
+                got = _acquire_onnx_image_encoder(model_name)
+                if got is not None:
+                    session, meta = got
+                    try:
+                        return _siglip_encoder.encode_image(session, meta, image)
+                    finally:
+                        with _clip_image_encoder_lock:
+                            _onnx_image_calls -= 1
+                            _onnx_image_last_used = time.monotonic()
+            result = _embed_image_siglip_torch(image)
+            if result is not None:
+                return result
+        raise RuntimeError("CLIP image encoder unavailable")
 
     import torch
 
@@ -419,6 +712,22 @@ def embed_image(image: Image.Image) -> np.ndarray:
         features = features / features.norm(dim=-1, keepdim=True)
 
     return features.squeeze().cpu().numpy().astype(np.float32)
+
+
+def _encode_text_clip_siglip(text: str) -> np.ndarray:
+    model_name = settings.models.clip
+    for _ in range(2):
+        if _onnx_encoders_enabled():
+            onnx = _get_onnx_text_encoder(model_name)
+            if onnx is not None:
+                session, tokenizer, table, meta = onnx
+                return _siglip_encoder.encode_text(
+                    session, tokenizer, table, meta, text
+                )
+        result = _embed_text_siglip(text)
+        if result is not None:
+            return result
+    raise RuntimeError("CLIP text encoder unavailable")
 
 
 @lru_cache(maxsize=512)
@@ -435,7 +744,7 @@ def embed_text_clip(text: str) -> np.ndarray:
         Normalized embedding vector of shape (CLIP_DIM,).
     """
     if _is_siglip_model(settings.models.clip):
-        arr = _embed_text_siglip(text)
+        arr = _encode_text_clip_siglip(text)
         arr.flags.writeable = False
         return arr
 

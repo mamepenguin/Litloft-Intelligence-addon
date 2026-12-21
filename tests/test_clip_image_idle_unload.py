@@ -13,7 +13,10 @@ import app.workers.clip as clip
 
 def _settings(timeout: int = 600) -> SimpleNamespace:
     return SimpleNamespace(
-        models=SimpleNamespace(clip="google/siglip2-base-patch16-256"),
+        models=SimpleNamespace(
+            clip="google/siglip2-base-patch16-256",
+            onnx_encoders=False,
+        ),
         memory=SimpleNamespace(clip_image_idle_unload=timeout),
     )
 

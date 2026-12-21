@@ -65,7 +65,7 @@ def test_spec_addon_221_importing_the_server_side_modules_loads_no_heavy_library
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("part", ["siglip-text", "siglip-vision", "unknown"])
+@pytest.mark.parametrize("part", ["unknown"])
 def test_spec_addon_221_the_build_child_refuses_a_part_this_phase_does_not_build(tmp_path, part):
     out = tmp_path / ".tmp-x-1"
     refused_out = tmp_path / ".tmp-y-1"
