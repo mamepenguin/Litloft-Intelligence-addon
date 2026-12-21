@@ -207,6 +207,17 @@ class IndexedFile(Base):
     )
 
 
+class RejectedTag(Base):
+    """A tag rejected for a file; only the file's own suggestions and its
+    neighbors' k-NN votes consult it."""
+
+    __tablename__ = "rejected_tags"
+
+    file_id: Mapped[str] = mapped_column(String, primary_key=True)
+    tag: Mapped[str] = mapped_column(String, primary_key=True)
+    rejected_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
 class IdfDocTerm(Base):
     """One distinct term of a file's TF-IDF document, for the corpus IDF."""
 

@@ -29,7 +29,7 @@ import numpy as np
 from sqlalchemy import text as sql_text
 
 from app.config import settings
-from app.database import get_litloft_db, get_search_db
+from app.database import get_litloft_db, get_search_db, get_search_db_read
 from app import llm_routing
 from app.llm_routing import Defer, Resolved
 from app.models import Embedding, IndexedFile, TranscriptChunk
@@ -220,6 +220,15 @@ class AutoTagsWorker:
         if await asyncio.to_thread(_has_suggested_tags, file_id):
             return
 
+        try:
+            rejected_tags = await asyncio.to_thread(_get_rejected_tags, file_id)
+        except Exception as e:
+            logger.warning(
+                "Auto-tags: failed to read rejected tags for %s: %s",
+                file_id, e,
+            )
+            return
+
         indexed_file = await asyncio.to_thread(_get_indexed_file, file_id)
         if indexed_file is None:
             return
@@ -241,6 +250,7 @@ class AutoTagsWorker:
             context_type,
             existing_tags,
             indexed_file["drive"],
+            rejected_tags,
         )
         t_cand = time.perf_counter() - t_cand_start
 
@@ -276,7 +286,7 @@ class AutoTagsWorker:
             )
             return
 
-        filtered = _filter_tags(tags, existing_tags)
+        filtered = _filter_tags(tags, existing_tags, rejected_tags)
         if not filtered:
             logger.info("Auto-tags: all tags filtered out for %s", file_id)
             return
@@ -352,6 +362,7 @@ def _generate_candidates(
     context_type: str,
     existing_tags: list[str],
     drive: str,
+    rejected_tags: set[str] | None = None,
 ) -> TagCandidates:
     """Collect tag candidates from all local signals within one drive.
 
@@ -382,17 +393,19 @@ def _generate_candidates(
 
     t0 = time.perf_counter()
     clip_tags = _safe_clip_candidates(
-        file_id, context_type, existing_tags, drive, clip_vectors
+        file_id, context_type, existing_tags, drive, clip_vectors, rejected_tags
     )
     t_clip = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    tfidf_tags = _safe_tfidf_candidates(file_id, existing_tags, drive)
+    tfidf_tags = _safe_tfidf_candidates(
+        file_id, existing_tags, drive, rejected_tags
+    )
     t_tfidf = time.perf_counter() - t0
 
     t0 = time.perf_counter()
     knn_tags = _safe_knn_candidates(
-        file_id, context_type, existing_tags, drive, clip_vectors
+        file_id, context_type, existing_tags, drive, clip_vectors, rejected_tags
     )
     t_knn = time.perf_counter() - t0
 
@@ -412,20 +425,26 @@ def _safe_clip_candidates(
     existing_tags: list[str],
     drive: str,
     vectors: list[np.ndarray] | None = None,
+    rejected_tags: set[str] | None = None,
 ) -> list[str]:
     if context_type not in ("image", "video"):
         return []
+    rejected = {t.strip().lower() for t in (rejected_tags or ())}
     try:
         scored = score_file_concepts(
             file_id,
             drive=drive,
             threshold=_CLIP_THRESHOLD,
-            top_k=_MAX_CLIP_CANDIDATES,
+            top_k=_MAX_CLIP_CANDIDATES + len(rejected),
             vectors=vectors,
         )
     except Exception as e:
         logger.warning("CLIP candidate scoring failed for %s: %s", file_id, e)
         return []
+    scored = [
+        (name, score) for name, score in scored
+        if name.strip().lower() not in rejected
+    ][:_MAX_CLIP_CANDIDATES]
     existing_lower = {t.lower() for t in existing_tags}
     return [name for name, _ in scored if name.lower() not in existing_lower]
 
@@ -436,6 +455,7 @@ def _safe_knn_candidates(
     existing_tags: list[str],
     drive: str,
     vectors: list[np.ndarray] | None = None,
+    rejected_tags: set[str] | None = None,
 ) -> list[str]:
     """Recommend tags from CLIP-similar already-tagged files in this drive.
 
@@ -453,6 +473,7 @@ def _safe_knn_candidates(
             k_neighbors=_KNN_NEIGHBORS,
             top_tags=_MAX_KNN_CANDIDATES,
             vectors=vectors,
+            rejected_tags=rejected_tags,
         )
     except Exception as e:
         logger.warning("k-NN tag recommendation failed for %s: %s", file_id, e)
@@ -465,12 +486,14 @@ def _safe_tfidf_candidates(
     file_id: str,
     existing_tags: list[str],
     drive: str,
+    rejected_tags: set[str] | None = None,
 ) -> list[str]:
+    rejected = {t.strip().lower() for t in (rejected_tags or ())}
     try:
         rows = get_tfidf_keywords_for_file(
             file_id,
             drive=drive,
-            k=_MAX_TFIDF_CANDIDATES,
+            k=_MAX_TFIDF_CANDIDATES + len(rejected),
             # Drop words that appear in only one file — almost always
             # a Whisper mis-transcription rather than a real topic.
             min_doc_freq=2,
@@ -478,16 +501,18 @@ def _safe_tfidf_candidates(
     except Exception as e:
         logger.warning("TF-IDF candidate extraction failed for %s: %s", file_id, e)
         return []
-    existing_lower = {t.lower() for t in existing_tags}
-    out: list[str] = []
+    selected: list[str] = []
     for row in rows:
         word = row.get("word") if isinstance(row, dict) else None
         if not isinstance(word, str) or not word:
             continue
-        if word.lower() in existing_lower:
+        if word.strip().lower() in rejected:
             continue
-        out.append(word)
-    return out
+        selected.append(word)
+        if len(selected) >= _MAX_TFIDF_CANDIDATES:
+            break
+    existing_lower = {t.lower() for t in existing_tags}
+    return [word for word in selected if word.lower() not in existing_lower]
 
 
 # ---------------------------------------------------------------------------
@@ -495,9 +520,14 @@ def _safe_tfidf_candidates(
 # ---------------------------------------------------------------------------
 
 
-def _filter_tags(tags: list, existing_tags: list[str]) -> list[str]:
+def _filter_tags(
+    tags: list,
+    existing_tags: list[str],
+    rejected_tags: set[str] | None = None,
+) -> list[str]:
     """Normalize a raw tag list: strings only, non-empty, not already applied."""
     existing_lower = {t.lower() for t in existing_tags}
+    rejected_lower = {t.strip().lower() for t in (rejected_tags or ())}
     seen: set[str] = set()
     out: list[str] = []
     for t in tags:
@@ -507,7 +537,7 @@ def _filter_tags(tags: list, existing_tags: list[str]) -> list[str]:
         if not trimmed:
             continue
         key = trimmed.lower()
-        if key in existing_lower or key in seen:
+        if key in existing_lower or key in rejected_lower or key in seen:
             continue
         seen.add(key)
         out.append(trimmed)
@@ -547,6 +577,16 @@ def _get_indexed_file(file_id: str) -> dict | None:
             "description": f.description,
             "tags_text": f.tags_text,
         }
+
+
+def _get_rejected_tags(file_id: str) -> set[str]:
+    """Get tags rejected for a file from the search database."""
+    with get_search_db_read() as session:
+        rows = session.execute(
+            sql_text("SELECT tag FROM rejected_tags WHERE file_id = :fid"),
+            {"fid": file_id},
+        ).fetchall()
+    return {row[0].strip().lower() for row in rows}
 
 
 def _get_existing_tags(file_id: str) -> list[str]:

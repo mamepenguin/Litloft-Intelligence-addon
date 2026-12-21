@@ -1,6 +1,7 @@
 """File inspection and suggested tags endpoints."""
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -1935,21 +1936,77 @@ def dismiss_suggested_tags(
     drive: str = Depends(require_drive),
 ) -> MessageResponse:
     """Dismiss suggested tags for a file."""
-    from app.database import get_search_db
+    from app.database import get_litloft_db, get_search_db
 
     _get_indexed_file_or_404(file_id, drive)
 
-    with get_search_db() as session:
-        result = session.execute(
-            sql_text(
-                "UPDATE suggested_tags SET status = 'dismissed' "
-                "WHERE file_id = :fid"
-            ),
-            {"fid": file_id},
+    try:
+        with get_litloft_db() as core:
+            rows = core.execute(
+                sql_text(
+                    "SELECT t.name FROM tags t "
+                    "JOIN file_tags ft ON t.id = ft.tag_id "
+                    "WHERE ft.file_id = :fid"
+                ),
+                {"fid": file_id},
+            ).fetchall()
+    except Exception as e:
+        logger.warning(
+            "Failed to read core tags for file %s (drive %s): %s",
+            file_id, drive, e,
         )
+        raise HTTPException(
+            status_code=503, detail="Core database unavailable"
+        ) from e
 
-    if result.rowcount == 0:
-        raise HTTPException(status_code=404, detail="No suggested tags found")
+    carried = {str(name).strip().lower() for (name,) in rows if name is not None}
+    now = datetime.now(UTC).isoformat()
+    try:
+        with get_search_db() as session:
+            row = session.execute(
+                sql_text("SELECT tags FROM suggested_tags WHERE file_id = :fid"),
+                {"fid": file_id},
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="No suggested tags found")
+            try:
+                candidates = json.loads(row[0])
+            except (json.JSONDecodeError, TypeError):
+                candidates = []
+            if not isinstance(candidates, list):
+                candidates = []
+            result = session.execute(
+                sql_text(
+                    "UPDATE suggested_tags SET status = 'dismissed' "
+                    "WHERE file_id = :fid"
+                ),
+                {"fid": file_id},
+            )
+            if result.rowcount == 0:
+                raise HTTPException(status_code=404, detail="No suggested tags found")
+            rejected: set[str] = set()
+            for raw in candidates:
+                if not isinstance(raw, str):
+                    continue
+                tag = raw.strip().lower()
+                if not tag or tag in carried or tag in rejected:
+                    continue
+                rejected.add(tag)
+                session.execute(
+                    sql_text(
+                        "INSERT OR IGNORE INTO rejected_tags "
+                        "(file_id, tag, rejected_at) VALUES (:fid, :tag, :at)"
+                    ),
+                    {"fid": file_id, "tag": tag, "at": now},
+                )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning(
+            "Failed to dismiss suggested tags for file %s (drive %s): %s",
+            file_id, drive, e,
+        )
+        raise
 
     return MessageResponse(status="ok", message="Suggested tags dismissed")
 

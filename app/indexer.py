@@ -3220,6 +3220,17 @@ def _purge_file(file_id: str) -> None:
             sql_text("DELETE FROM suggested_tags WHERE file_id = :fid"),
             {"fid": file_id},
         )
+        has_rejected_tags = session.execute(
+            sql_text(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='table' AND name='rejected_tags'"
+            )
+        ).fetchone()
+        if has_rejected_tags is not None:
+            session.execute(
+                sql_text("DELETE FROM rejected_tags WHERE file_id = :fid"),
+                {"fid": file_id},
+            )
         session.execute(
             sql_text("DELETE FROM suggested_chapters WHERE file_id = :fid"),
             {"fid": file_id},
