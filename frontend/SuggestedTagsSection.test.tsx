@@ -242,4 +242,30 @@ describe("SuggestedTagsSection — the offer moves to the AI menu", () => {
       expect(regenerateSuggestedTags).toHaveBeenCalledWith("fMd000000001", "media"),
     );
   });
+  it("does not show the dismissed candidates again while a new set is made", async () => {
+    vi.mocked(getSuggestedTags)
+      .mockResolvedValueOnce({
+        available: true,
+        file_id: "fMd000000001",
+        tags: ["old-one"],
+        status: "pending",
+        model: "m",
+      } as never)
+      .mockResolvedValue({
+        available: false,
+        tags: [],
+        status: null,
+        model: null,
+      } as never);
+    renderWithActionMenu();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Close/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "AI" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: /Create AI tag candidates/ }),
+    );
+    await waitFor(() => expect(regenerateSuggestedTags).toHaveBeenCalled());
+
+    expect(screen.queryByText("old-one")).toBeNull();
+  });
 });
