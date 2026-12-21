@@ -88,6 +88,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         backend = importlib.import_module(args.backend)
+        prepare = getattr(backend, "prepare", None)
+        if prepare is not None:
+            prepare()
         emit({"event": "loading"})
         model = backend.load(args.model, args.cache_dir)
     except Exception:

@@ -20,6 +20,25 @@ logger = logging.getLogger(__name__)
 
 _manager: HelperManager | None = None
 _manager_lock = threading.Lock()
+_closed = False
+
+
+def reset() -> None:
+    """Reopen the module for a new server lifespan."""
+    global _closed
+    with _manager_lock:
+        _closed = False
+
+
+def shutdown() -> None:
+    """Mark the module closed and stop the helper manager if one exists."""
+    global _closed, _manager
+    with _manager_lock:
+        _closed = True
+        manager = _manager
+        _manager = None
+        if manager is not None:
+            manager.shutdown()
 
 
 def is_enabled() -> bool:
@@ -46,13 +65,19 @@ def _default_command() -> list[str]:
     ]
 
 
-def _get_manager() -> HelperManager:
+def _get_manager() -> HelperManager | None:
     global _manager
-    if _manager is not None:
-        return _manager
+    manager = _manager
+    if manager is not None:
+        return manager
+    if _closed:
+        return None
     with _manager_lock:
-        if _manager is None:
-            _manager = HelperManager(command=_default_command())
+        if _manager is not None:
+            return _manager
+        if _closed:
+            return None
+        _manager = HelperManager(command=_default_command())
         return _manager
 
 
@@ -89,6 +114,8 @@ def generate_caption(image: Image.Image) -> str | None:
 
     try:
         manager = _get_manager()
+        if manager is None:
+            return None
         settings = config.settings
         text = manager.caption(
             image,

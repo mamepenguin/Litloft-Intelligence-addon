@@ -72,6 +72,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan: initialize databases and start indexer."""
     logger.info("Semantic search service starting (v%s)", settings.service_version)
 
+    from app.workers import blip
+
+    blip.reset()
+
     # Started first so it covers startup too: a stall during DB init or
     # the first reconcile is exactly as invisible as one at steady state.
     watchdog = LoopWatchdog(asyncio.get_running_loop())
@@ -439,11 +443,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     # Shutdown
-    from app.workers import blip
-
-    blip_manager = blip._manager
-    if blip_manager is not None:
-        await asyncio.to_thread(blip_manager.shutdown)
+    if dependencies._index_manager is not None:
+        dependencies._index_manager.pause()
+    blip_shutdown = asyncio.create_task(asyncio.to_thread(blip.shutdown))
     await followup_worker.stop()
     idf_backfill_task.cancel()
     try:
@@ -507,8 +509,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await change_frame_move_task
     except asyncio.CancelledError:
         pass
+    await blip_shutdown
     if dependencies._index_manager is not None:
         await dependencies._index_manager.stop()
+        dependencies._index_manager = None
     watchdog.stop()
     logger.info("Semantic search service stopped")
 

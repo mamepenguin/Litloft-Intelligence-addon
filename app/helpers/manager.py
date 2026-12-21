@@ -87,6 +87,7 @@ class _Child:
         self.proc = proc
         self.write_lock = threading.Lock()
         self.reader_eof = threading.Event()
+        self.last_stderr: str | None = None
         self.threads: list[threading.Thread] = []
 
     def start_threads(self, manager: "HelperManager") -> None:
@@ -364,11 +365,13 @@ class HelperManager:
                 self._phase = None
                 self._state = "absent"
             code = self._resolve_exit_code(child, child.proc.poll())
+            self._kill_and_reap(child)
+            if code is None:
+                code = child.proc.returncode
             logger.warning(
                 "BLIP helper found dead before a request (exit code %s); replacing",
                 code,
             )
-            self._kill_and_reap(child)
 
     # -- stopping ----------------------------------------------------------------------------
 
@@ -519,23 +522,35 @@ class HelperManager:
                 self._phase = None
             if reason == "exit":
                 code = self._resolve_exit_code(child, code)
+                self._kill_and_reap(child)
+                if code is None:
+                    code = child.proc.returncode
                 where = "ready" if phase == "loading" else "loading"
-                logger.warning(
-                    "BLIP helper failed to start: exited with code %s before %s",
-                    code,
-                    where,
-                )
+                if child.last_stderr:
+                    logger.warning(
+                        "BLIP helper failed to start: exited with code %s before %s: %s",
+                        code,
+                        where,
+                        child.last_stderr,
+                    )
+                else:
+                    logger.warning(
+                        "BLIP helper failed to start: exited with code %s before %s",
+                        code,
+                        where,
+                    )
             elif reason == "timeout_loading":
                 logger.warning(
                     "BLIP helper failed to start: timed out waiting for loading "
                     "line after 120s deadline"
                 )
+                self._kill_and_reap(child)
             else:
                 logger.warning(
                     "BLIP helper failed to start: timed out waiting for ready "
                     "line after 900s deadline"
                 )
-            self._kill_and_reap(child)
+                self._kill_and_reap(child)
             with self._state_lock:
                 if self._state != "closed":
                     self._state = "absent"
@@ -551,8 +566,10 @@ class HelperManager:
                 if self._state != "closed":
                     self._state = "absent"
             code = self._resolve_exit_code(child, code)
-            logger.warning("BLIP helper exited while idle with code %s", code)
             self._kill_and_reap(child)
+            if code is None:
+                code = child.proc.returncode
+            logger.warning("BLIP helper exited while idle with code %s", code)
 
     def _handle_busy_exit(self, child: _Child, code) -> None:
         with self._lifecycle_lock:
@@ -569,10 +586,12 @@ class HelperManager:
                 if self._state != "closed":
                     self._state = "absent"
             code = self._resolve_exit_code(child, code)
+            self._kill_and_reap(child)
+            if code is None:
+                code = child.proc.returncode
             logger.warning(
                 "BLIP helper exited with code %s while serving a request", code
             )
-            self._kill_and_reap(child)
             if pending is not None:
                 pending.event.set()
 
@@ -611,8 +630,10 @@ class HelperManager:
                 if self._state != "closed":
                     self._state = "absent"
             code = self._resolve_exit_code(child, code)
-            logger.info("BLIP helper stopped with code %s", code)
             self._kill_and_reap(child)
+            if code is None:
+                code = child.proc.returncode
+            logger.info("BLIP helper stopped with code %s", code)
 
     def _handle_stopping_timeout(self, child: _Child) -> None:
         with self._lifecycle_lock:
@@ -650,13 +671,14 @@ class HelperManager:
     def _resolve_exit_code(self, child: _Child, code):
         if code is not None:
             return code
-        for _ in range(10):
-            time.sleep(0.02)
-            self._clock()
+        deadline = time.monotonic() + 2.0
+        while True:
             code = child.proc.poll()
             if code is not None:
                 return code
-        return code
+            if time.monotonic() >= deadline:
+                return code
+            time.sleep(0.02)
 
     def _kill_and_reap(self, child: _Child) -> None:
         proc = child.proc
@@ -719,17 +741,26 @@ class HelperManager:
             return
         if event == "ready":
             matched = False
+            elapsed = 0.0
             with self._state_lock:
                 if self._child is child and self._state == "starting":
+                    now = self._clock()
+                    elapsed = now - self._started_at
                     self._state = "idle"
                     self._phase = None
                     self._consecutive_failures = 0
                     self._backoff_until = None
-                    self._last_used = self._clock()
+                    self._last_used = now
                     self._ready_serial += 1
                     matched = True
             if not matched:
                 logger.warning("BLIP helper ignored unexpected ready line")
+            else:
+                logger.info(
+                    "BLIP helper ready (pid %d, %.1fs from start)",
+                    child.proc.pid,
+                    elapsed,
+                )
             return
         if event in ("caption", "error"):
             request_id = obj.get("id")
@@ -797,6 +828,7 @@ class HelperManager:
             discarding = False
             if not line and not truncated:
                 return
+            child.last_stderr = line
             now = self._clock()
             while recent and recent[0] <= now - 1.0:
                 recent.popleft()
