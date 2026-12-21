@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -209,6 +210,17 @@ def dismiss_suggested_tag(
                     "tags": json.dumps(remaining, ensure_ascii=False),
                     "status": status,
                     "fid": body.file_id,
+                },
+            )
+            session.execute(
+                sql_text(
+                    "INSERT OR IGNORE INTO rejected_tags "
+                    "(file_id, tag, rejected_at) VALUES (:fid, :tag, :at)"
+                ),
+                {
+                    "fid": body.file_id,
+                    "tag": needle,
+                    "at": datetime.now(UTC).isoformat(),
                 },
             )
     except HTTPException:

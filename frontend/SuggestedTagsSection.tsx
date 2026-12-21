@@ -100,6 +100,7 @@ export default function SuggestedTagsSection({ fileId, drive }: SuggestedTagsSec
 
   const handleRegenerate = useCallback(async () => {
     setRegenerating(true);
+    setData(null);
     setAcceptedTags(new Set());
     setHidden(false);
     try {

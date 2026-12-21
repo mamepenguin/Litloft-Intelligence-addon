@@ -42,6 +42,7 @@ def _auto_tags(monkeypatch, make_settings) -> dict:
         at, "settings", make_settings(features=FeaturesConfig(auto_tags="on_index"))
     )
     monkeypatch.setattr(at, "_has_suggested_tags", lambda fid: False)
+    monkeypatch.setattr(at, "_get_rejected_tags", lambda fid: set())
     monkeypatch.setattr(at, "_get_indexed_file", _indexed)
     monkeypatch.setattr(at, "_get_existing_tags", lambda fid: [])
     monkeypatch.setattr(

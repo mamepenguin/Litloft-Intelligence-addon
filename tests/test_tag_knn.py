@@ -41,6 +41,7 @@ class TestRecommendTagsBySimilarity:
     ):
         neighbors = neighbors or []
         tags_by_file = tags_by_file or {}
+        monkeypatch.setattr(tag_knn, "_load_rejections", lambda ids: {})
         monkeypatch.setattr(
             tag_knn, "_average_clip_vector", lambda fid, vectors=None: query_vec
         )

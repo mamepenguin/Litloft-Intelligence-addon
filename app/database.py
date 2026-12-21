@@ -194,9 +194,10 @@ def init_search_db() -> None:
         _migrate_transcript_speaker_id_columns(conn)
         _create_job_records_table(conn)
 
-    # Create suggested_tags table for auto-tagging
+    # Create suggested_tags and rejected_tags tables for auto-tagging
     with _search_engine.connect() as conn:
         _create_suggested_tags_table(conn)
+        _create_rejected_tags_table(conn)
         conn.commit()
 
     # LLM-generated media chapter candidates. Raw SQL is intentional:
@@ -1873,6 +1874,18 @@ def _create_suggested_tags_table(conn: object) -> None:
         "  context_type TEXT NOT NULL,"
         "  created_at TEXT NOT NULL,"
         "  status TEXT NOT NULL DEFAULT 'pending'"
+        ")"
+    ))
+
+
+def _create_rejected_tags_table(conn: object) -> None:
+    """Create the rejected_tags table for dismissed AI tag candidates."""
+    conn.execute(text(
+        "CREATE TABLE IF NOT EXISTS rejected_tags ("
+        "  file_id TEXT NOT NULL,"
+        "  tag TEXT NOT NULL,"
+        "  rejected_at TEXT NOT NULL,"
+        "  PRIMARY KEY (file_id, tag)"
         ")"
     ))
 

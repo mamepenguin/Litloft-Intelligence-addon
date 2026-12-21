@@ -283,6 +283,28 @@ def _load_tags_for_files(
     return dict(grouped)
 
 
+def _load_rejections(file_ids: list[str]) -> dict[str, set[str]]:
+    """Fetch rejected tag names for the given neighbor file IDs."""
+    if not file_ids:
+        return {}
+    with get_search_db_read() as session:
+        placeholders = ",".join(f":id{i}" for i in range(len(file_ids)))
+        params: dict[str, str] = {
+            f"id{i}": fid for i, fid in enumerate(file_ids)
+        }
+        rows = session.execute(
+            sql_text(
+                "SELECT file_id, tag FROM rejected_tags "
+                f"WHERE file_id IN ({placeholders})"
+            ),
+            params,
+        ).fetchall()
+    rejected: dict[str, set[str]] = defaultdict(set)
+    for file_id, tag in rows:
+        rejected[file_id].add(tag.strip().lower())
+    return dict(rejected)
+
+
 def recommend_tags_by_similarity(
     file_id: str,
     *,
@@ -291,6 +313,7 @@ def recommend_tags_by_similarity(
     top_tags: int = 10,
     min_support: int = _MIN_SUPPORT,
     vectors: list[np.ndarray] | None = None,
+    rejected_tags: set[str] | None = None,
 ) -> list[tuple[str, float]]:
     """Suggest tags by looking at already-tagged visually similar files.
 
@@ -311,6 +334,8 @@ def recommend_tags_by_similarity(
         vectors: Optional pre-loaded CLIP vectors for this file, passed
             through to ``_average_clip_vector`` to avoid a redundant
             DB round trip when another pipeline already fetched them.
+        rejected_tags: Tags already rejected for the source file; dropped
+            before the ``top_tags`` cut.
 
     Returns:
         List of (tag_name, confidence_score) sorted by score desc.
@@ -325,8 +350,25 @@ def recommend_tags_by_similarity(
 
     neighbor_ids = [fid for fid, _ in neighbors]
     tags_by_file = _load_tags_for_files(neighbor_ids, drive)
-    if not tags_by_file:
+    if not any(tags_by_file.get(fid) for fid, _ in neighbors):
         return []
+
+    try:
+        rejections_by_file = _load_rejections(neighbor_ids)
+    except Exception as e:
+        logger.warning(
+            "k-NN rejection lookup failed for %s (drive %s): %s",
+            file_id, drive, e,
+        )
+        return []
+
+    own_rejected = {
+        tag.strip().lower() for tag in (rejected_tags or ())
+    }
+    lower_spellings_by_file = {
+        fid: {t.strip().lower() for t in tags_by_file.get(fid, [])}
+        for fid, _ in neighbors
+    }
 
     # Similarity-weighted vote: tags from more-similar neighbors count more.
     tag_score: dict[str, float] = defaultdict(float)
@@ -336,11 +378,26 @@ def recommend_tags_by_similarity(
             tag_score[tag] += sim
             tag_support[tag] += 1
 
-    # Filter by minimum support so single-occurrence tags don't bubble up.
-    ranked = [
-        (tag, score)
-        for tag, score in tag_score.items()
-        if tag_support[tag] >= min_support
-    ]
+    ranked: list[tuple[str, float]] = []
+    for tag, score in tag_score.items():
+        if tag_support[tag] < min_support:
+            continue
+        form = tag.strip().lower()
+        if form in own_rejected:
+            continue
+        rejecter_sims = [
+            sim
+            for fid, sim in neighbors
+            if form in rejections_by_file.get(fid, set())
+            and form not in lower_spellings_by_file[fid]
+        ]
+        if len(rejecter_sims) > tag_support[tag]:
+            continue
+        if rejecter_sims:
+            score -= sum(rejecter_sims)
+            if score <= 0:
+                continue
+        ranked.append((tag, score))
+
     ranked.sort(key=lambda x: x[1], reverse=True)
     return ranked[:top_tags]

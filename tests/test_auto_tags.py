@@ -431,6 +431,7 @@ class TestProcessFileBranches:
         from app.workers import auto_tags as at
 
         monkeypatch.setattr(at, "_has_suggested_tags", lambda fid: False)
+        monkeypatch.setattr(at, "_get_rejected_tags", lambda fid: set())
         monkeypatch.setattr(
             at,
             "_get_indexed_file",
