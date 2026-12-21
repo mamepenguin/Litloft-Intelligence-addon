@@ -574,6 +574,7 @@ def sig(world):  # noqa: F811
     mp.setitem(sys.modules, "onnxruntime", w.ort)
     mp.setitem(sys.modules, "tokenizers", w.tokenizers)
     mp.setitem(sys.modules, "transformers", w.hf)
+    w.behaviour = by_part({})
 
     import app.encoders as encoders_pkg
 
