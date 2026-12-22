@@ -33,6 +33,7 @@ from app.database import get_litloft_db, get_search_db, get_search_db_read
 from app import llm_routing
 from app.llm_routing import Defer, Resolved
 from app.models import Embedding, IndexedFile, TranscriptChunk
+from app.name_words import build_name_words, normalize_word
 from app.prompt_loader import render
 from app.tfidf import get_tfidf_keywords_for_file
 from app.workers.clip_concepts import load_file_clip_vectors, score_file_concepts
@@ -229,6 +230,8 @@ class AutoTagsWorker:
             )
             return
 
+        name_words = await asyncio.to_thread(_get_name_words, file_id)
+
         indexed_file = await asyncio.to_thread(_get_indexed_file, file_id)
         if indexed_file is None:
             return
@@ -251,6 +254,7 @@ class AutoTagsWorker:
             existing_tags,
             indexed_file["drive"],
             rejected_tags,
+            name_words,
         )
         t_cand = time.perf_counter() - t_cand_start
 
@@ -286,7 +290,7 @@ class AutoTagsWorker:
             )
             return
 
-        filtered = _filter_tags(tags, existing_tags, rejected_tags)
+        filtered = _filter_tags(tags, existing_tags, rejected_tags, name_words)
         if not filtered:
             logger.info("Auto-tags: all tags filtered out for %s", file_id)
             return
@@ -363,6 +367,7 @@ def _generate_candidates(
     existing_tags: list[str],
     drive: str,
     rejected_tags: set[str] | None = None,
+    name_words: set[str] | None = None,
 ) -> TagCandidates:
     """Collect tag candidates from all local signals within one drive.
 
@@ -393,19 +398,21 @@ def _generate_candidates(
 
     t0 = time.perf_counter()
     clip_tags = _safe_clip_candidates(
-        file_id, context_type, existing_tags, drive, clip_vectors, rejected_tags
+        file_id, context_type, existing_tags, drive, clip_vectors, rejected_tags,
+        name_words,
     )
     t_clip = time.perf_counter() - t0
 
     t0 = time.perf_counter()
     tfidf_tags = _safe_tfidf_candidates(
-        file_id, existing_tags, drive, rejected_tags
+        file_id, existing_tags, drive, rejected_tags, name_words
     )
     t_tfidf = time.perf_counter() - t0
 
     t0 = time.perf_counter()
     knn_tags = _safe_knn_candidates(
-        file_id, context_type, existing_tags, drive, clip_vectors, rejected_tags
+        file_id, context_type, existing_tags, drive, clip_vectors, rejected_tags,
+        name_words,
     )
     t_knn = time.perf_counter() - t0
 
@@ -426,16 +433,18 @@ def _safe_clip_candidates(
     drive: str,
     vectors: list[np.ndarray] | None = None,
     rejected_tags: set[str] | None = None,
+    name_words: set[str] | None = None,
 ) -> list[str]:
     if context_type not in ("image", "video"):
         return []
     rejected = {t.strip().lower() for t in (rejected_tags or ())}
+    names = name_words or set()
     try:
         scored = score_file_concepts(
             file_id,
             drive=drive,
             threshold=_CLIP_THRESHOLD,
-            top_k=_MAX_CLIP_CANDIDATES + len(rejected),
+            top_k=_MAX_CLIP_CANDIDATES + len(rejected) + len(names),
             vectors=vectors,
         )
     except Exception as e:
@@ -444,6 +453,7 @@ def _safe_clip_candidates(
     scored = [
         (name, score) for name, score in scored
         if name.strip().lower() not in rejected
+        and normalize_word(name) not in names
     ][:_MAX_CLIP_CANDIDATES]
     existing_lower = {t.lower() for t in existing_tags}
     return [name for name, _ in scored if name.lower() not in existing_lower]
@@ -456,6 +466,7 @@ def _safe_knn_candidates(
     drive: str,
     vectors: list[np.ndarray] | None = None,
     rejected_tags: set[str] | None = None,
+    name_words: set[str] | None = None,
 ) -> list[str]:
     """Recommend tags from CLIP-similar already-tagged files in this drive.
 
@@ -466,12 +477,13 @@ def _safe_knn_candidates(
     """
     if context_type not in ("image", "video"):
         return []
+    names = name_words or set()
     try:
         scored = recommend_tags_by_similarity(
             file_id,
             drive=drive,
             k_neighbors=_KNN_NEIGHBORS,
-            top_tags=_MAX_KNN_CANDIDATES,
+            top_tags=_MAX_KNN_CANDIDATES + len(names),
             vectors=vectors,
             rejected_tags=rejected_tags,
         )
@@ -479,7 +491,11 @@ def _safe_knn_candidates(
         logger.warning("k-NN tag recommendation failed for %s: %s", file_id, e)
         return []
     existing_lower = {t.lower() for t in existing_tags}
-    return [name for name, _ in scored if name.lower() not in existing_lower]
+    kept = [name for name, _ in scored if normalize_word(name) not in names]
+    return [
+        name for name in kept[:_MAX_KNN_CANDIDATES]
+        if name.lower() not in existing_lower
+    ]
 
 
 def _safe_tfidf_candidates(
@@ -487,13 +503,15 @@ def _safe_tfidf_candidates(
     existing_tags: list[str],
     drive: str,
     rejected_tags: set[str] | None = None,
+    name_words: set[str] | None = None,
 ) -> list[str]:
     rejected = {t.strip().lower() for t in (rejected_tags or ())}
+    names = name_words or set()
     try:
         rows = get_tfidf_keywords_for_file(
             file_id,
             drive=drive,
-            k=_MAX_TFIDF_CANDIDATES + len(rejected),
+            k=_MAX_TFIDF_CANDIDATES + len(rejected) + len(names),
             # Drop words that appear in only one file — almost always
             # a Whisper mis-transcription rather than a real topic.
             min_doc_freq=2,
@@ -506,7 +524,7 @@ def _safe_tfidf_candidates(
         word = row.get("word") if isinstance(row, dict) else None
         if not isinstance(word, str) or not word:
             continue
-        if word.strip().lower() in rejected:
+        if word.strip().lower() in rejected or normalize_word(word) in names:
             continue
         selected.append(word)
         if len(selected) >= _MAX_TFIDF_CANDIDATES:
@@ -524,10 +542,12 @@ def _filter_tags(
     tags: list,
     existing_tags: list[str],
     rejected_tags: set[str] | None = None,
+    name_words: set[str] | None = None,
 ) -> list[str]:
     """Normalize a raw tag list: strings only, non-empty, not already applied."""
     existing_lower = {t.lower() for t in existing_tags}
     rejected_lower = {t.strip().lower() for t in (rejected_tags or ())}
+    names = name_words or set()
     seen: set[str] = set()
     out: list[str] = []
     for t in tags:
@@ -538,6 +558,8 @@ def _filter_tags(
             continue
         key = trimmed.lower()
         if key in existing_lower or key in rejected_lower or key in seen:
+            continue
+        if normalize_word(trimmed) in names:
             continue
         seen.add(key)
         out.append(trimmed)
@@ -587,6 +609,26 @@ def _get_rejected_tags(file_id: str) -> set[str]:
             {"fid": file_id},
         ).fetchall()
     return {row[0].strip().lower() for row in rows}
+
+
+def _get_name_words(file_id: str) -> set[str]:
+    try:
+        with get_litloft_db() as session:
+            row = session.execute(
+                sql_text("SELECT file_path, title FROM files WHERE id = :fid"),
+                {"fid": file_id},
+            ).fetchone()
+    except Exception as e:
+        logger.warning(
+            "Auto-tags: failed to read file name for %s: %s", file_id, e,
+        )
+        return set()
+    if row is None:
+        logger.warning(
+            "Auto-tags: no core row found for %s; skipping name filter", file_id,
+        )
+        return set()
+    return build_name_words(row[0], row[1])
 
 
 def _get_existing_tags(file_id: str) -> list[str]:
