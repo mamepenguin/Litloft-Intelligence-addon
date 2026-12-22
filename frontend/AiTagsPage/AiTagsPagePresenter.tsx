@@ -257,9 +257,11 @@ function AiTagCard({
 function ResultPanel({
   result,
   onRetryFailed,
+  retryDisabled,
 }: {
   result: ApproveAllResult;
   onRetryFailed: () => void;
+  retryDisabled: boolean;
 }) {
   const t = useTranslations("aiTags");
   return (
@@ -290,7 +292,11 @@ function ResultPanel({
       )}
       {result.failed.length > 0 && (
         <div>
-          <Button variant="secondary" onClick={onRetryFailed}>
+          <Button
+            variant="secondary"
+            onClick={onRetryFailed}
+            disabled={retryDisabled}
+          >
             {t("retryFailed", { count: formatCount(result.failed.length) })}
           </Button>
         </div>
@@ -594,7 +600,11 @@ export default function AiTagsPagePresenter({
       return (
         <>
           {result && (
-            <ResultPanel result={result} onRetryFailed={onRetryFailed} />
+            <ResultPanel
+              result={result}
+              onRetryFailed={onRetryFailed}
+              retryDisabled={bulkActionsDisabled}
+            />
           )}
           {dismissResult !== null && (
             <DismissResultPanel count={dismissResult} />
@@ -615,7 +625,11 @@ export default function AiTagsPagePresenter({
     return (
       <>
         {result && (
-          <ResultPanel result={result} onRetryFailed={onRetryFailed} />
+          <ResultPanel
+              result={result}
+              onRetryFailed={onRetryFailed}
+              retryDisabled={bulkActionsDisabled}
+            />
         )}
         {dismissResult !== null && (
           <DismissResultPanel count={dismissResult} />

@@ -310,7 +310,7 @@ describe("SPEC-ADDON-231 the outcome", () => {
 
     await waitFor(() => expect(resultCount(bodyText())).toBe(2));
     await waitFor(() => expect(hasCard("f02.md")).toBe(true));
-    expect(hasCard("f01.md")).toBe(false);
+    await waitFor(() => expect(hasCard("f01.md")).toBe(false));
     expect(bodyText()).not.toMatch(/却下できませんでした/);
   });
 
@@ -680,6 +680,30 @@ describe("SPEC-ADDON-231 I9: nothing else can start while Approve all or Dismiss
       await waitFor(() => expect(hasCard("f01.md")).toBe(false));
     },
   );
+
+  it("while a card Dismiss is in flight the retry of a failed Approve all cannot start", async () => {
+    seed(4);
+    server.saveFailures.set("f04", () => new Error("disk full"));
+    await mount();
+    fireEvent.click(approveAllButtons()[0]);
+    await waitFor(() => expect(openDialog()).not.toBeNull());
+    fireEvent.click(buttonsLabeled(CONFIRM, openDialog()!)[0]);
+    await waitFor(() => expect(buttonsLabeled(/やり直す/)).toHaveLength(1));
+    const held = gate();
+    server.cardDismissGate = held.promise;
+    dismissOn("f04.md");
+    await waitFor(() => expect(server.cardDismissSent).toBeGreaterThan(0));
+    await settle(50);
+    const savesBefore = server.saves.length;
+
+    expect(buttonsLabeled(/やり直す/)[0].disabled).toBe(true);
+    fireEvent.click(buttonsLabeled(/やり直す/)[0]);
+    await settle(100);
+
+    expect(server.saves).toHaveLength(savesBefore);
+    held.release();
+    await waitFor(() => expect(hasCard("f04.md")).toBe(false));
+  });
 
   it("leaving the page while the list loads starts nothing further", async () => {
     seed(3);

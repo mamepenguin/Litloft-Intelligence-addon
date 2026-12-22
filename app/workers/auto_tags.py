@@ -491,11 +491,11 @@ def _safe_knn_candidates(
         logger.warning("k-NN tag recommendation failed for %s: %s", file_id, e)
         return []
     existing_lower = {t.lower() for t in existing_tags}
+    kept = [name for name, _ in scored if normalize_word(name) not in names]
     return [
-        name for name, _ in scored
-        if normalize_word(name) not in names
-        and name.lower() not in existing_lower
-    ][:_MAX_KNN_CANDIDATES]
+        name for name in kept[:_MAX_KNN_CANDIDATES]
+        if name.lower() not in existing_lower
+    ]
 
 
 def _safe_tfidf_candidates(

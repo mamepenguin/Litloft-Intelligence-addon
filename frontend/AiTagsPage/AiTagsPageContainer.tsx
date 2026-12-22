@@ -747,7 +747,7 @@ export default function AiTagsPageContainer() {
   }
 
   function handleRetryFailed() {
-    if (!result || bulkLocked || !selectedTag) return;
+    if (!result || bulkLocked || busyIds.size > 0 || !selectedTag) return;
     const ids = result.failed.map((item) => item.fileId);
     if (ids.length === 0) return;
     void runApproveAll(selectedTag, ids);
