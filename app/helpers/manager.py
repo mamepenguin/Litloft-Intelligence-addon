@@ -87,6 +87,8 @@ class _Child:
         self.proc = proc
         self.write_lock = threading.Lock()
         self.reader_eof = threading.Event()
+        self.watched_reply_id: int | None = None
+        self.watched_reply = threading.Event()
         self.last_stderr: str | None = None
         self.threads: list[threading.Thread] = []
 
@@ -417,6 +419,9 @@ class HelperManager:
         pending = None
         with self._state_lock:
             was_idle = self._state == "idle"
+            if self._state == "busy" and self._pending is not None:
+                if self._child is not None:
+                    self._child.watched_reply_id = self._pending.id
             self._state = "closed"
             self._phase = None
             pending = self._pending
@@ -432,14 +437,18 @@ class HelperManager:
                 self._child = None
                 self._phase = None
             if child is not None:
+                started = self._clock()
+                stop_sent = was_idle
                 if was_idle:
                     self._send_stop(child)
-                started = self._clock()
                 while True:
                     if child.proc.poll() is not None:
                         break
                     if self._clock() - started >= SHUTDOWN_GRACE:
                         break
+                    if not stop_sent and child.watched_reply.is_set():
+                        self._send_stop(child)
+                        stop_sent = True
                     time.sleep(0.05)
                 self._kill_and_reap(child)
 
@@ -801,6 +810,11 @@ class HelperManager:
                     self._state = "idle"
                     self._last_used = self._clock()
                     matched = True
+                elif (
+                    self._state == "closed"
+                    and child.watched_reply_id == request_id
+                ):
+                    child.watched_reply.set()
             if not matched:
                 logger.warning(
                     "BLIP helper dropped reply for request id %s", request_id

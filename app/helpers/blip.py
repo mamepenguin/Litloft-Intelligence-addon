@@ -86,6 +86,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     input_thread.start()
 
+    # A normal return finalizes the interpreter while the daemon input thread holds
+    # the stdin buffer lock, which aborts the process with SIGABRT.
+    def leave(code: int) -> None:
+        for stream in (sys.stdout, sys.stderr, protocol):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        os._exit(code)
+
     try:
         backend = importlib.import_module(args.backend)
         prepare = getattr(backend, "prepare", None)
@@ -95,8 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         model = backend.load(args.model, args.cache_dir)
     except Exception:
         traceback.print_exc()
-        sys.stderr.flush()
-        return 1
+        leave(1)
     emit({"event": "ready"})
 
     from PIL import Image
