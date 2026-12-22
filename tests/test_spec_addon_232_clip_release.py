@@ -384,6 +384,34 @@ def test_spec_addon_232_i5_a_torch_call_in_flight_blocks_the_release_and_the_col
     assert torch_model.clip._siglip_full_model is None
 
 
+def test_spec_addon_232_i5_unload_full_model_with_a_call_in_flight_returns_false_and_keeps_the_model(torch_model, trace, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(torch_model.clip, "_siglip_image_calls", 1)
+
+    assert torch_model.clip.unload_full_model() is False
+
+    assert trace.names == []
+    assert torch_model.clip._siglip_full_model is not None
+
+    monkeypatch.setattr(torch_model.clip, "_siglip_image_calls", 0)
+    assert torch_model.clip.unload_full_model() is True
+    assert trace.names == ["gc", "trim"]
+    assert torch_model.clip._siglip_full_model is None
+
+
+def test_spec_addon_232_i9_a_held_encoder_lock_keeps_a_stale_torch_model_and_collects_nothing(torch_model, trace):  # noqa: F811
+    torch_model.go_stale()
+
+    with held_elsewhere(torch_model.clip._clip_image_encoder_lock):
+        torch_model.clip.check_idle_unload()
+
+    assert trace.names == []
+    assert torch_model.clip._siglip_full_model is not None
+
+    torch_model.clip.check_idle_unload()
+    assert trace.names == ["gc", "trim"]
+    assert torch_model.clip._siglip_full_model is None
+
+
 def test_spec_addon_232_i5_a_timeout_of_zero_never_releases_the_torch_model_on_the_tick(torch_model, trace):  # noqa: F811
     torch_model.set_timeout(0)
     torch_model.go_stale()
