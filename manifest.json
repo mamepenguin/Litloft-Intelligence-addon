@@ -750,6 +750,19 @@
         "response_filter": null
       },
       {
+        "path": "/suggested-tag-index/dismiss-tag",
+        "methods": [
+          "POST"
+        ],
+        "pre_check": {
+          "type": "addon_feature",
+          "feature": "auto_tags"
+        },
+        "require_drive": true,
+        "response_filter": null,
+        "timeout": 30
+      },
+      {
         "path": "/files/{file_id}/summary",
         "methods": [
           "GET"

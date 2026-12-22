@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text as sql_text
 
 import app.config as config
@@ -38,6 +38,11 @@ def valid_tag(tag: str) -> bool:
 class DismissSuggestedTagRequest(BaseModel):
     file_id: str
     tag: str
+
+
+class DismissSuggestedTagForFilesRequest(BaseModel):
+    tag: str
+    file_ids: list[str] = Field(..., max_length=_MAX_FILE_IDS)
 
 
 def _load_index(
@@ -74,7 +79,10 @@ def _load_index(
                 {"drive": drive},
             ).fetchall()
     except Exception as exc:
-        logger.warning("Failed to read core database for drive %s: %s", drive, exc)
+        logger.warning(
+            "Failed to read core database for drive %s: %s",
+            drive, exc, exc_info=True,
+        )
         raise HTTPException(
             status_code=503, detail="Core database unavailable"
         ) from exc
@@ -232,3 +240,78 @@ def dismiss_suggested_tag(
         )
         raise
     return {"status": "ok"}
+
+
+@router.post("/suggested-tag-index/dismiss-tag")
+def dismiss_suggested_tag_for_files(
+    body: DismissSuggestedTagForFilesRequest,
+    drive: str = Depends(require_drive),
+) -> dict[str, Any]:
+    """Remove one candidate tag from the named files of the drive's tag list."""
+    if config.settings.features.auto_tags == "false":
+        raise HTTPException(status_code=400, detail="Auto-tags feature is disabled")
+
+    tag_files, _ = _load_index(drive)
+    key = body.tag.strip().lower()
+    listed = tag_files.get(key, set())
+    targets = list(dict.fromkeys(
+        file_id for file_id in body.file_ids if file_id in listed
+    ))
+    if not targets:
+        return {"status": "ok", "dismissed": 0}
+
+    at = datetime.now(UTC).isoformat()
+    changed = 0
+    try:
+        with get_search_db() as session:
+            for file_id in targets:
+                row = session.execute(
+                    sql_text(
+                        "SELECT tags, status FROM suggested_tags "
+                        "WHERE file_id = :fid"
+                    ),
+                    {"fid": file_id},
+                ).fetchone()
+                if row is None:
+                    continue
+                try:
+                    tags = json.loads(row[0])
+                except (json.JSONDecodeError, TypeError):
+                    tags = []
+                if not isinstance(tags, list):
+                    tags = []
+                remaining = [
+                    t for t in tags
+                    if not (isinstance(t, str) and t.strip().lower() == key)
+                ]
+                if len(remaining) == len(tags):
+                    continue
+                status = "dismissed" if not remaining else row[1]
+                session.execute(
+                    sql_text(
+                        "UPDATE suggested_tags SET tags = :tags, status = :status "
+                        "WHERE file_id = :fid"
+                    ),
+                    {
+                        "tags": json.dumps(remaining, ensure_ascii=False),
+                        "status": status,
+                        "fid": file_id,
+                    },
+                )
+                session.execute(
+                    sql_text(
+                        "INSERT OR IGNORE INTO rejected_tags "
+                        "(file_id, tag, rejected_at) VALUES (:fid, :tag, :at)"
+                    ),
+                    {"fid": file_id, "tag": key, "at": at},
+                )
+                changed += 1
+    except Exception:
+        logger.warning(
+            "Failed to dismiss suggested tag %r for drive %s",
+            body.tag, drive, exc_info=True,
+        )
+        raise HTTPException(
+            status_code=500, detail="Failed to dismiss suggested tag"
+        ) from None
+    return {"status": "ok", "dismissed": changed}

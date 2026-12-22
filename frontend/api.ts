@@ -735,6 +735,26 @@ export async function dismissSuggestedTag(
   );
 }
 
+export interface DismissSuggestedTagAllResponse {
+  status: string;
+  dismissed: number;
+}
+
+export async function dismissSuggestedTagAll(
+  tag: string,
+  fileIds: string[],
+  drive: string,
+): Promise<DismissSuggestedTagAllResponse> {
+  return fetchJSONWithDetail<DismissSuggestedTagAllResponse>(
+    `${API_BASE}/addons/intelligence/suggested-tag-index/dismiss-tag`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...driveHeaders(drive) },
+      body: JSON.stringify({ tag, file_ids: fileIds }),
+    },
+  );
+}
+
 // LLM-derived chapter candidates. Candidates stay in the Intelligence
 // database until the user approves the whole set; approval promotes them
 // into core's curated chapters through the addon backend.
