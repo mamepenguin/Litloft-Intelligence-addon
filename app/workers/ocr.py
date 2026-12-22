@@ -26,6 +26,7 @@ from app.models import IndexedFile, PictureLines
 from app.workers.clip import IMAGE_TYPES
 from app.workers.metadata import _remove_embeddings, _store_embedding, embed_passages
 from app import extraction
+from app.utils import memory
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +112,10 @@ def unload_engine() -> None:
     """Release the engine so its memory returns to the OS."""
     global _engine
     with _lock:
+        released = _engine is not None
         _engine = None
+    if released:
+        memory.release_freed_memory()
 
 
 def check_idle_unload() -> None:
