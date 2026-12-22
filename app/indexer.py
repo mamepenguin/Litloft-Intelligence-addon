@@ -77,6 +77,7 @@ from app.workers.frame_ocr import (
 )
 from app.workers.frame_scan import index_frame_scan
 from app.workers.page_ocr import index_page_ocr
+from app.workers import blip
 from app.workers import loft_media
 from app.workers.ocr import (
     check_idle_unload as check_ocr_idle_unload,
@@ -2431,6 +2432,9 @@ class IndexManager:
         while True:
             try:
                 await self._pause_event.wait()
+                if blip.is_closed():
+                    await asyncio.sleep(1)
+                    continue
                 batch = await self._collect_batch(TaskType.CLIP, 1)
 
                 if not batch:

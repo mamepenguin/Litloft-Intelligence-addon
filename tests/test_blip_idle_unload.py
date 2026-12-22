@@ -1,164 +1,167 @@
-"""Tests for BLIP idle unload behavior.
+"""BLIP idle unload, now over the helper process (SPEC-ADDON-228 item 6, SPEC-ADDON-229 item 11,
+invariant I4).
 
-Verifies that check_idle_unload() respects the configured timeout
-and only unloads when the model has been idle long enough.
+``memory.blip_idle_unload`` governs how long the helper lives after the end of its last
+request. The cases are those of the in-process version, each kept as a case over the manager
+with an injected clock: the "loaded" state is a live helper, "unload" is the helper process
+having exited and been reaped.
 """
 
-import sys
-from unittest.mock import MagicMock
+from __future__ import annotations
 
 import pytest
 
-# Stub out heavy dependencies before importing app.workers.blip
-for _mod in (
-    "PIL", "PIL.Image", "torch", "transformers",
-):
-    if _mod not in sys.modules:
-        sys.modules[_mod] = MagicMock()
-
-from app import config as app_config
-from app.workers import blip
-
-
-@pytest.fixture(autouse=True)
-def reset_blip_state():
-    """Reset BLIP module state before each test."""
-    blip._model = None
-    blip._processor = None
-    blip._loaded = False
-    blip._last_used = 0.0
-    yield
-    blip._model = None
-    blip._processor = None
-    blip._loaded = False
-    blip._last_used = 0.0
+from tests.blip_helper_doubles import (
+    env,  # noqa: F401
+    is_reaped,
+    is_running,
+    make_image,
+    pillow_real,  # noqa: F401
+    state_of,
+    timed,
+    wait_for,
+)
 
 
-def _patch_memory(
-    monkeypatch: pytest.MonkeyPatch, blip_idle_unload: int,
-) -> None:
-    """Patch settings.memory.blip_idle_unload in the blip module."""
-    monkeypatch.setattr(
-        blip, "settings", app_config.Settings(
-            intelligence_data_dir=app_config.settings.intelligence_data_dir,
-            litloft_db_path=app_config.settings.litloft_db_path,
-            model_cache_dir=app_config.settings.model_cache_dir,
-            search_db_path=app_config.settings.search_db_path,
-            memory=app_config.MemoryConfig(
-                whisper_idle_unload=300,
-                blip_idle_unload=blip_idle_unload,
-            ),
-        ),
-    )
+def _warm(env):  # noqa: F811
+    """A live helper that finished its last request at the clock's current time."""
+    manager = env.start_blip()
+    assert env.caption(make_image()) is not None
+    pid = env.last_pid()
+    assert is_running(pid)
+    return manager, pid
 
 
 class TestUnloadModel:
-    """Tests for unload_model()."""
+    """SPEC-ADDON-228 item 7: ``unload_model`` asks the manager to stop the helper, without waiting."""
 
-    def test_unload_when_loaded(self):
-        """unload_model clears state when model is loaded."""
-        blip._model = MagicMock()
-        blip._processor = MagicMock()
-        blip._loaded = True
+    def test_unload_when_loaded(self, env):  # noqa: F811
+        """SPEC-ADDON-228 I4: a live helper is stopped and reaped, and the call does not wait for it."""
+        from app.workers import blip
+
+        _, pid = _warm(env)
+        env.directive(stop_delay=1.0)
+
+        _, elapsed = timed(blip.unload_model)
+
+        assert elapsed < 0.1
+        assert wait_for(lambda: is_reaped(pid), 10), "the helper was not stopped and reaped"
+
+    def test_unload_when_not_loaded_is_safe(self, env):  # noqa: F811
+        """SPEC-ADDON-228 I4: with no helper alive, unload does nothing, raises nothing, starts nothing."""
+        from app.workers import blip
+
+        env.start_blip()
 
         blip.unload_model()
 
-        assert blip._model is None
-        assert blip._processor is None
-        assert blip._loaded is False
-
-    def test_unload_when_not_loaded_is_safe(self):
-        """unload_model is safe to call when no model is loaded."""
-        blip._model = None
-        blip._processor = None
-        blip._loaded = False
-
-        # Should not raise
-        blip.unload_model()
-
-        assert blip._model is None
+        assert env.starts() == []
 
 
 class TestCheckIdleUnload:
-    """Tests for check_idle_unload()."""
+    """SPEC-ADDON-228 item 6 and SPEC-ADDON-229 item 11: ``check_idle_unload``."""
 
-    def test_no_unload_when_timeout_zero(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ):
-        """timeout=0 disables idle unload entirely."""
-        _patch_memory(monkeypatch, blip_idle_unload=0)
-        blip._model = MagicMock()
-        blip._processor = MagicMock()
-        blip._loaded = True
-        blip._last_used = 0.0  # very old
+    def test_no_unload_when_timeout_zero(self, env):  # noqa: F811
+        """SPEC-ADDON-228 I4: timeout=0 disables idle unload entirely."""
+        from app.workers import blip
+
+        env.settings(blip_idle_unload=0)
+        _, pid = _warm(env)
+        env.clock.advance(10**6)
 
         blip.check_idle_unload()
 
-        # Model should still be loaded
-        assert blip._loaded is True
-        assert blip._model is not None
+        assert not wait_for(lambda: not is_running(pid), 1.0), "a helper was stopped with blip_idle_unload=0"
+        assert env.caption(make_image(seed=2)) is not None
+        assert len(env.starts()) == 1, "the next caption must be answered by the same helper"
 
-    def test_no_unload_when_not_loaded(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ):
-        """Skip gracefully when no model is loaded."""
-        _patch_memory(monkeypatch, blip_idle_unload=300)
-        blip._model = None
-        blip._loaded = False
+    def test_no_unload_when_not_loaded(self, env):  # noqa: F811
+        """SPEC-ADDON-228 I4: skip gracefully when no helper is alive; nothing is started."""
+        from app.workers import blip
 
-        # Should not raise
-        blip.check_idle_unload()
-
-        assert blip._loaded is False
-
-    def test_no_unload_when_recently_used(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ):
-        """Model stays loaded if used within the idle window."""
-        _patch_memory(monkeypatch, blip_idle_unload=300)
-
-        import time
-        blip._model = MagicMock()
-        blip._processor = MagicMock()
-        blip._loaded = True
-        blip._last_used = time.monotonic() - 100  # 100 seconds ago (< 300)
+        env.settings(blip_idle_unload=300)
+        env.start_blip()
+        env.clock.advance(10**6)
 
         blip.check_idle_unload()
 
-        assert blip._loaded is True
-        assert blip._model is not None
+        assert env.starts() == []
 
-    def test_unload_when_idle_exceeded(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ):
-        """Model is unloaded once idle time exceeds the timeout."""
-        _patch_memory(monkeypatch, blip_idle_unload=300)
+    def test_no_unload_when_recently_used(self, env):  # noqa: F811
+        """SPEC-ADDON-228 I4: the helper stays if its last request ended within the idle window."""
+        from app.workers import blip
 
-        import time
-        blip._model = MagicMock()
-        blip._processor = MagicMock()
-        blip._loaded = True
-        blip._last_used = time.monotonic() - 400  # 400 seconds ago (> 300)
+        env.settings(blip_idle_unload=300)
+        _, pid = _warm(env)
+        env.clock.advance(100)
 
         blip.check_idle_unload()
 
-        assert blip._loaded is False
-        assert blip._model is None
-        assert blip._processor is None
+        assert not wait_for(lambda: not is_running(pid), 1.0)
 
-    def test_unload_exact_boundary(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ):
-        """Idle exactly at timeout does NOT unload (uses strict >)."""
-        _patch_memory(monkeypatch, blip_idle_unload=300)
+    def test_unload_when_idle_exceeded(self, env):  # noqa: F811
+        """SPEC-ADDON-228 I4: the helper exits once the idle time exceeds the timeout, and the call returns at once."""
+        from app.workers import blip
 
-        import time
-        blip._model = MagicMock()
-        blip._processor = MagicMock()
-        blip._loaded = True
-        # Make elapsed just under the threshold
-        blip._last_used = time.monotonic() - 299
+        env.settings(blip_idle_unload=300)
+        manager, pid = _warm(env)
+        env.clock.advance(400)
+
+        _, elapsed = timed(blip.check_idle_unload)
+
+        assert elapsed < 0.1
+        assert wait_for(lambda: is_reaped(pid), 10), "the idle helper did not exit"
+        assert wait_for(lambda: state_of(manager) == "absent", 5)
+
+    def test_unload_exact_boundary(self, env):  # noqa: F811
+        """SPEC-ADDON-228 I4: just under the threshold does not unload."""
+        from app.workers import blip
+
+        env.settings(blip_idle_unload=300)
+        _, pid = _warm(env)
+        env.clock.advance(299)
 
         blip.check_idle_unload()
 
-        assert blip._loaded is True
+        assert not wait_for(lambda: not is_running(pid), 1.0)
+
+    def test_idle_exactly_at_the_timeout_does_not_unload(self, env):  # noqa: F811
+        """SPEC-ADDON-229 item 11: 'longer than' is strict."""
+        from app.workers import blip
+
+        env.settings(blip_idle_unload=300)
+        _, pid = _warm(env)
+        env.clock.advance(300)
+
+        blip.check_idle_unload()
+
+        assert not wait_for(lambda: not is_running(pid), 1.0)
+
+    def test_one_second_over_the_timeout_unloads(self, env):  # noqa: F811
+        """SPEC-ADDON-229 item 11: the boundary from the other side."""
+        from app.workers import blip
+
+        env.settings(blip_idle_unload=300)
+        _, pid = _warm(env)
+        env.clock.advance(301)
+
+        blip.check_idle_unload()
+
+        assert wait_for(lambda: is_reaped(pid), 10)
+
+
+@pytest.mark.parametrize("timeout", [1, 60, 300, 3600])
+def test_spec_addon_228_i4_the_threshold_is_the_configured_value(env, timeout):  # noqa: F811
+    """SPEC-ADDON-228 I4: the idle limit is ``memory.blip_idle_unload``, whatever its value."""
+    from app.workers import blip
+
+    env.settings(blip_idle_unload=timeout)
+    _, pid = _warm(env)
+    env.clock.advance(timeout - 0.5)
+    blip.check_idle_unload()
+    assert not wait_for(lambda: not is_running(pid), 0.7), f"stopped half a second before {timeout}s"
+
+    env.clock.advance(1.0)
+    blip.check_idle_unload()
+
+    assert wait_for(lambda: is_reaped(pid), 10), f"not stopped half a second after {timeout}s"

@@ -646,7 +646,7 @@ memory:
   # Lower this (e.g. 60-120) if you run a local LLM alongside intelligence
   # and want Whisper to release RAM sooner between indexing bursts.
   whisper_idle_unload: 300
-  # Unload BLIP model after idle (seconds, 0 = never unload)
+  # Stop the BLIP helper process after idle (seconds, 0 = never stop)
   blip_idle_unload: 300
   # Unload the OCR engine after idle (seconds, 0 = never unload)
   ocr_idle_unload: 300
