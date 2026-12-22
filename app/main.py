@@ -443,8 +443,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     # Shutdown
-    if dependencies._index_manager is not None:
-        dependencies._index_manager.pause()
     blip_shutdown = asyncio.create_task(asyncio.to_thread(blip.shutdown))
     await followup_worker.stop()
     idf_backfill_task.cancel()
@@ -512,7 +510,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await blip_shutdown
     if dependencies._index_manager is not None:
         await dependencies._index_manager.stop()
-        dependencies._index_manager = None
     watchdog.stop()
     logger.info("Semantic search service stopped")
 

@@ -41,6 +41,13 @@ def shutdown() -> None:
             manager.shutdown()
 
 
+def is_closed() -> bool:
+    """Whether the module is closed until the next reset()."""
+    # Not under _manager_lock: shutdown holds that lock while it waits for the
+    # helper to exit, and the event loop must keep running meanwhile.
+    return _closed
+
+
 def is_enabled() -> bool:
     """Check if BLIP model is configured.
 

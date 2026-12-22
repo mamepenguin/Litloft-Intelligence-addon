@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -94,36 +95,88 @@ async def test_spec_addon_229_i13_a_shutdown_with_no_manager_still_closes_the_mo
     assert len(env.starts()) == 1
 
 
-# --- F2: the index manager is paused before the BLIP manager closes ---------------------------
+# --- F2: shutdown stops CLIP work through the closed BLIP module, not the user pause -----------
 
 
-async def test_spec_addon_229_i13_the_lifespan_pauses_the_index_manager_before_it_starts_the_blip_shutdown(env, served):  # noqa: F811
+async def test_spec_addon_229_a_closed_blip_holds_the_clip_worker_until_reset(monkeypatch):
+    from app.indexer import IndexManager, IndexTask, TaskType
+    from app.workers import blip
+
+    manager = IndexManager()
+    taken = []
+    real_collect = manager._collect_batch
+
+    async def spy_collect(task_type, max_size):
+        taken.append("collect")
+        return await real_collect(task_type, max_size)
+
+    async def fake_index_clip(file_id):
+        taken.append(file_id)
+        return False
+
+    monkeypatch.setattr(manager, "_collect_batch", spy_collect)
+    monkeypatch.setattr("app.indexer.index_clip", fake_index_clip)
+    await manager._enqueue(IndexTask(file_id="pic1", task_type=TaskType.CLIP))
+
+    blip.reset()
+    blip.shutdown()
+    worker = asyncio.create_task(manager._clip_worker())
+    try:
+        await asyncio.sleep(0.3)
+        assert taken == [], "the worker took a CLIP task while BLIP was closed"
+        assert manager._queues[TaskType.CLIP].qsize() == 1
+
+        await asyncio.sleep(1.2)
+        assert taken == [], "the worker took a CLIP task while BLIP stayed closed"
+        assert manager._queues[TaskType.CLIP].qsize() == 1
+        assert blip.is_closed() is True
+
+        blip.reset()
+        assert blip.is_closed() is False
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and len(taken) < 2:
+            await asyncio.sleep(0.05)
+        assert taken[:2] == ["collect", "pic1"]
+        assert manager._queues[TaskType.CLIP].qsize() == 0
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_spec_addon_229_the_lifespan_shutdown_leaves_the_queue_unpaused(env, served):  # noqa: F811
     from app import dependencies
 
-    manager = env.start_blip(clock=None)
-    seen = {"calls": []}
+    env.start_blip(clock=None)
+    pause_calls = []
+    paused_seen = []
+    stop_polling = threading.Event()
 
     async with served.running():
         index_manager = dependencies._index_manager
         real_pause = index_manager.pause
 
         def spy_pause():
-            seen["calls"].append("pause")
+            pause_calls.append("pause")
             real_pause()
 
         env.monkeypatch.setattr(index_manager, "pause", spy_pause)
 
-        real_shutdown = manager.shutdown
+        def poll():
+            while not stop_polling.is_set():
+                if index_manager.is_paused():
+                    paused_seen.append(True)
+                    return
+                time.sleep(0.01)
 
-        def spy_shutdown():
-            seen["calls"].append("blip_shutdown")
-            seen["paused_when_blip_shutdown_began"] = index_manager.is_paused()
-            real_shutdown()
+        poller = threading.Thread(target=poll, daemon=True)
+        poller.start()
 
-        env.monkeypatch.setattr(manager, "shutdown", spy_shutdown)
-
-    assert seen["calls"][:2] == ["pause", "blip_shutdown"]
-    assert seen.get("paused_when_blip_shutdown_began") is True
+    stop_polling.set()
+    poller.join(timeout=2.0)
+    assert not poller.is_alive(), "a worker polling is_paused would stay parked"
+    assert pause_calls == [], "shutdown paused the user-facing queue"
+    assert paused_seen == [], "shutdown paused the user-facing queue while a poller waited"
+    assert index_manager.is_paused() is False
 
 
 # --- F3: other shutdown steps run while the BLIP shutdown waits -------------------------------
