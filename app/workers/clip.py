@@ -38,6 +38,7 @@ from app.vec_partition import (
 )
 from app.config import settings, validate_file_path
 from app.database import get_search_db, get_search_db_read
+from app.utils import memory as _memory
 from app.frame_cache import frame_cache_dir, round_ms, tile_cache_dir
 from app.models import Embedding, IndexedFile
 from app.video_frames import extract_frame
@@ -615,7 +616,8 @@ def unload_full_model() -> bool:
             return False
         _siglip_full_model = None
         _siglip_full_loaded = False
-        return True
+    _memory.release_freed_memory()
+    return True
 
 
 def check_idle_unload() -> None:
@@ -628,6 +630,7 @@ def check_idle_unload() -> None:
     # for seconds, so a held lock skips the tick instead of stalling the loop.
     if not _clip_image_encoder_lock.acquire(blocking=False):
         return
+    released_session = False
     try:
         if (
             _onnx_image_session is not None
@@ -635,9 +638,12 @@ def check_idle_unload() -> None:
             and time.monotonic() - _onnx_image_last_used > idle_timeout
         ):
             _onnx_image_session = None
+            released_session = True
             logger.info("Releasing SigLIP vision session (idle timeout)")
     finally:
         _clip_image_encoder_lock.release()
+    if released_session:
+        _memory.release_freed_memory()
     if _siglip_full_model is None:
         return
     if _siglip_image_calls > 0:
