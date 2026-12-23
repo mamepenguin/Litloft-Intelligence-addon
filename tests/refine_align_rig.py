@@ -221,6 +221,7 @@ class FakeAlignManager:
         timeout=None,
         allow_start=True,
         lock_timeout=None,
+        budget_deadline=None,
     ):
         if not self._alive:
             return RequestResult("closed")
