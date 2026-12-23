@@ -556,11 +556,12 @@ def align_span(
         else:
             return "unavailable", None
 
+    window_length = round(float(end) - float(start), 6)
     result = manager.align(
         path=file_path,
         span=[float(start), float(end)],
         chunk_start=0.0,
-        chunk_end=float(end) - float(start),
+        chunk_end=window_length,
         text=text,
         language=lang,
         chars=want_chars,
@@ -575,7 +576,7 @@ def align_span(
             units = _build_units(
                 reply.get("segments") or [],
                 chunk_start=0.0,
-                chunk_end=float(end) - float(start),
+                chunk_end=window_length,
                 want_chars=want_chars,
             )
             if not units:
