@@ -25,9 +25,9 @@ _ALIGN_TIMEOUT = 120.0
 _WINDOW_BUDGET_SECONDS = 150.0
 _LOCK_WAIT_SECONDS = 10.0
 _IDLE_LINGER_SECONDS = 60.0
-# Why not chunk_end=window_length: the helper rounds word times to milliseconds,
-# so the last word's end can land up to half a millisecond past the window.
-_SPAN_END_TOLERANCE_SECONDS = 0.0005
+# Why not compare without slack: the helper rounds word times to milliseconds,
+# so a word at the window edge can overshoot it by up to half a millisecond.
+_EDGE_SLACK_SECONDS = 0.0006
 
 _manager: AlignHelperManager | None = None
 _manager_lock = threading.Lock()
@@ -389,8 +389,10 @@ def _build_units(
         # Clamp to the caller's window: WhisperX wav2vec2 CTC can emit
         # edge tokens with timestamps that slightly overflow the
         # [chunk_start, chunk_end] segment (rounding, padding frames).
-        if ts < chunk_start or te > chunk_end:
+        if ts < chunk_start - _EDGE_SLACK_SECONDS or te > chunk_end + _EDGE_SLACK_SECONDS:
             continue
+        ts = min(max(ts, chunk_start), chunk_end)
+        te = min(max(te, chunk_start), chunk_end)
         units.append({
             "text": tok["text"],
             "timestamp_start": ts,
@@ -580,7 +582,7 @@ def align_span(
             units = _build_units(
                 reply.get("segments") or [],
                 chunk_start=0.0,
-                chunk_end=window_length + _SPAN_END_TOLERANCE_SECONDS,
+                chunk_end=window_length,
                 want_chars=want_chars,
             )
             if not units:
