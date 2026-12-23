@@ -239,7 +239,11 @@ def _decode_audio(file_path: str) -> np.ndarray:
 
 
 def _speech_spans(samples: np.ndarray) -> list[tuple[int, int]]:
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    from app.workers import ml_imports
+
+    vad = ml_imports.import_faster_whisper("vad")
+    VadOptions = vad.VadOptions
+    get_speech_timestamps = vad.get_speech_timestamps
 
     options = VadOptions(
         max_speech_duration_s=(

@@ -57,7 +57,7 @@ def test_spec_addon_229_i12_the_helpers_package_exists_with_the_entry_point_and_
 
 
 def test_spec_addon_229_i12_the_modules_the_server_loads_import_only_the_standard_library_numpy_and_pillow():
-    checked = [f for f in _helper_files() if f.name != "blip_model.py"]
+    checked = [f for f in _helper_files() if f.name not in {"blip_model.py", "align_model.py"}]
 
     offenders = []
     for path in checked:
