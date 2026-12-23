@@ -200,6 +200,7 @@ class AlignHelperManager:
         timeout: float | None = None,
         allow_start: bool = True,
         lock_timeout: float | None = None,
+        budget_deadline: float | None = None,
     ) -> RequestResult:
         fields = {
             "path": path,
@@ -210,7 +211,14 @@ class AlignHelperManager:
             "language": language,
             "chars": bool(chars),
         }
-        return self.request("align", fields, timeout=timeout, allow_start=allow_start, lock_timeout=lock_timeout)
+        return self.request(
+            "align",
+            fields,
+            timeout=timeout,
+            allow_start=allow_start,
+            lock_timeout=lock_timeout,
+            budget_deadline=budget_deadline,
+        )
 
     def request(
         self,
@@ -220,6 +228,7 @@ class AlignHelperManager:
         timeout: float | None = None,
         allow_start: bool = True,
         lock_timeout: float | None = None,
+        budget_deadline: float | None = None,
     ) -> RequestResult:
         if timeout is None:
             timeout = CONTRACT_TIMEOUTS.get(op, ALIGN_TIMEOUT)
@@ -259,7 +268,9 @@ class AlignHelperManager:
                     with self._state_lock:
                         if self._state == "closed":
                             return RequestResult("closed")
-                setup = self._prepare_request(op, fields, timeout, allow_start)
+                setup = self._prepare_request(
+                    op, fields, timeout, allow_start, budget_deadline
+                )
                 if isinstance(setup, RequestResult):
                     return setup
                 child, pending, header = setup
@@ -294,7 +305,14 @@ class AlignHelperManager:
                 return RequestResult("busy", reason="lock")
             time.sleep(0.01)
 
-    def _prepare_request(self, op: str, fields: dict, timeout: float, allow_start: bool):
+    def _prepare_request(
+        self,
+        op: str,
+        fields: dict,
+        timeout: float,
+        allow_start: bool,
+        budget_deadline: float | None = None,
+    ):
         if not allow_start:
             with self._state_lock:
                 if self._state == "closed":
@@ -306,7 +324,9 @@ class AlignHelperManager:
                     return RequestResult("unavailable", reason="no_helper")
                 if op == "align" and fields.get("span") is None and fields.get("path") not in self._loaded_paths:
                     return RequestResult("unavailable", reason="not_loaded")
-                return self._begin_request_locked(child, op, fields, timeout)
+                return self._begin_request_locked(
+                    child, op, fields, timeout, budget_deadline
+                )
 
         replacement_used = False
         while True:
@@ -324,7 +344,9 @@ class AlignHelperManager:
                 if state == "idle":
                     child = self._child
                     if child is not None and self._child_alive_locked(child):
-                        return self._begin_request_locked(child, op, fields, timeout)
+                        return self._begin_request_locked(
+                            child, op, fields, timeout, budget_deadline
+                        )
                     action = "replace_dead"
                 elif state == "absent":
                     action = "start"
@@ -353,8 +375,14 @@ class AlignHelperManager:
         op: str,
         fields: dict,
         timeout: float,
+        budget_deadline: float | None = None,
     ):
         now = self._clock()
+        if budget_deadline is not None:
+            remaining = budget_deadline - now
+            if remaining <= 0:
+                return RequestResult("busy", reason="budget")
+            timeout = min(timeout, remaining)
         self._next_request_id += 1
         request_id = self._next_request_id
         pending = _Pending(request_id, op, dict(fields), timeout, child.number)

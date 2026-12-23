@@ -25,6 +25,9 @@ _ALIGN_TIMEOUT = 120.0
 _WINDOW_BUDGET_SECONDS = 150.0
 _LOCK_WAIT_SECONDS = 10.0
 _IDLE_LINGER_SECONDS = 60.0
+# Why not chunk_end=window_length: the helper rounds word times to milliseconds,
+# so the last word's end can land up to half a millisecond past the window.
+_SPAN_END_TOLERANCE_SECONDS = 0.0005
 
 _manager: AlignHelperManager | None = None
 _manager_lock = threading.Lock()
@@ -478,6 +481,7 @@ def align_segment(
         timeout=timeout,
         allow_start=False,
         lock_timeout=lock_wait,
+        budget_deadline=deadline,
     )
     _stamp_result(manager, result)
 
@@ -576,7 +580,7 @@ def align_span(
             units = _build_units(
                 reply.get("segments") or [],
                 chunk_start=0.0,
-                chunk_end=window_length,
+                chunk_end=window_length + _SPAN_END_TOLERANCE_SECONDS,
                 want_chars=want_chars,
             )
             if not units:
