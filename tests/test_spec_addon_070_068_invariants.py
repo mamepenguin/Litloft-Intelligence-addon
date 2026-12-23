@@ -385,7 +385,7 @@ class TestI14RefineAlignmentFailureKeepsWords:
             words=[{"text": "alpha", "start": 0.2, "end": 1.0}],
         )
         before = search_db.words(FILE)
-        monkeypatch.setattr(aligner, "_load_align_model", lambda language: None)
+        monkeypatch.setattr(aligner, "align_segment", lambda **kwargs: None)
 
         with search_db.Session() as session:
             changed = refine.realign_words_for_chunk(
@@ -422,6 +422,7 @@ class TestI15EventReasons:
         monkeypatch.setattr(refine, "recompute_chunk_embeddings", AsyncMock())
         monkeypatch.setattr(refine, "rechunk_from_words", lambda *a, **k: [])
         monkeypatch.setattr(refine.aligner, "job_scope", nullcontext)
+        monkeypatch.setattr(refine.aligner, "load_waveform", lambda *a, **k: None)
 
         asyncio.run(refine._run_refine_job(
             FILE, "job1", [], resolved_with(MagicMock(), model="m")

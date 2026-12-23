@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
-import sys
-from unittest.mock import MagicMock
-
 import pytest
 
+from app.helpers.align import _reduce_segments
 from app.workers import aligner
+from tests.align_helper_doubles import (  # noqa: F401
+    aligner_module,
+    env,
+    reopen_aligner,
+    write_media,
+)
 
 
-def _install(monkeypatch, segments, language):
-    aligner.release_all()
-    fake = MagicMock()
-    fake.align = MagicMock(return_value={"segments": segments})
-    monkeypatch.setitem(sys.modules, "whisperx", fake)
-    aligner._align_models[language] = (MagicMock(), MagicMock())
-    return fake
+def _install(env, segments, language):  # noqa: F811
+    env.start_aligner()
+    want_chars = language.split("-")[0].lower() in {"ja", "zh", "ko", "th"}
+    env.directive(ops={"align": {"segments": _reduce_segments(segments, want_chars)}})
+    aligner = aligner_module()
+    aligner.acquire_job()
+    return aligner.load_waveform(write_media(env.media_dir / "a.mp4", seconds=20))
 
 
 def _words(*rows):
@@ -27,24 +31,25 @@ def _chars(*rows):
     return {"chars": [{"char": c, "start": s, "end": e} for c, s, e in rows]}
 
 
-def _align(text, language, start=0.0, end=20.0):
-    return aligner.align_segment(
-        waveform=object(),
-        chunk_start=start,
-        chunk_end=end,
-        text=text,
-        language=language,
-    )
+def _align(handle, text, language, start=0.0, end=20.0):
+    with aligner.window_budget():
+        return aligner.align_segment(
+            handle,
+            chunk_start=start,
+            chunk_end=end,
+            text=text,
+            language=language,
+        )
 
 
 def _triples(rows):
     return [(r["text"], r["timestamp_start"], r["timestamp_end"]) for r in rows]
 
 
-def test_spec_addon_013_every_sentence_of_a_word_level_result_is_kept_in_order(monkeypatch):
+def test_spec_addon_013_every_sentence_of_a_word_level_result_is_kept_in_order(env):  # noqa: F811
     text = "We walked far. It rained all day. Then we went home."
-    _install(
-        monkeypatch,
+    handle = _install(
+        env,
         [
             _words(("We", 0.0, 0.4), ("walked", 0.4, 0.9), ("far.", 0.9, 1.5)),
             _words(
@@ -59,7 +64,7 @@ def test_spec_addon_013_every_sentence_of_a_word_level_result_is_kept_in_order(m
         "en",
     )
 
-    rows = _align(text, "en")
+    rows = _align(handle, text, "en")
 
     assert rows is not None
     assert [r["text"] for r in rows] == text.split()
@@ -69,10 +74,10 @@ def test_spec_addon_013_every_sentence_of_a_word_level_result_is_kept_in_order(m
 
 
 def test_spec_addon_013_every_sentence_of_a_character_level_result_is_kept_in_order(
-    monkeypatch,
+    env,  # noqa: F811
 ):
-    _install(
-        monkeypatch,
+    handle = _install(
+        env,
         [
             _chars(("歩", 0.0, 0.2), ("い", 0.2, 0.4), ("た", 0.4, 0.6), ("。", 0.6, 0.7)),
             _chars(("雨", 1.0, 1.2), ("だ", 1.2, 1.4), ("。", 1.4, 1.5)),
@@ -80,15 +85,15 @@ def test_spec_addon_013_every_sentence_of_a_character_level_result_is_kept_in_or
         "ja",
     )
 
-    rows = _align("歩いた。雨だ。", "ja")
+    rows = _align(handle, "歩いた。雨だ。", "ja")
 
     assert rows is not None
     assert [r["text"] for r in rows] == list("歩いた。雨だ。")
 
 
-def test_spec_addon_013_empty_first_sentence_still_yields_the_later_rows(monkeypatch):
-    _install(
-        monkeypatch,
+def test_spec_addon_013_empty_first_sentence_still_yields_the_later_rows(env):  # noqa: F811
+    handle = _install(
+        env,
         [
             {"words": []},
             _words(("It", 2.0, 2.3), ("rained.", 2.3, 2.8)),
@@ -98,7 +103,7 @@ def test_spec_addon_013_empty_first_sentence_still_yields_the_later_rows(monkeyp
         "en",
     )
 
-    rows = _align("It rained. Then home.", "en")
+    rows = _align(handle, "It rained. Then home.", "en")
 
     assert rows is not None
     assert [r["text"] for r in rows] == ["It", "rained.", "Then", "home."]
@@ -112,17 +117,17 @@ def test_spec_addon_013_empty_first_sentence_still_yields_the_later_rows(monkeyp
     ],
     ids=["two-empty", "one-empty"],
 )
-def test_spec_addon_013_no_rows_in_any_sentence_yields_none(monkeypatch, segments):
-    _install(monkeypatch, segments, "en")
+def test_spec_addon_013_no_rows_in_any_sentence_yields_none(env, segments):  # noqa: F811
+    handle = _install(env, segments, "en")
 
-    assert _align("It rained. Then home.", "en") is None
+    assert _align(handle, "It rained. Then home.", "en") is None
 
 
 def test_spec_addon_013_rows_out_of_time_order_across_sentences_keep_segment_order(
-    monkeypatch,
+    env,  # noqa: F811
 ):
-    _install(
-        monkeypatch,
+    handle = _install(
+        env,
         [
             _words(("late", 6.0, 6.5), ("first.", 6.5, 7.0)),
             _words(("early", 2.0, 2.5), ("second.", 2.5, 3.0)),
@@ -130,17 +135,17 @@ def test_spec_addon_013_rows_out_of_time_order_across_sentences_keep_segment_ord
         "en",
     )
 
-    rows = _align("late first. early second.", "en", start=1.0, end=10.0)
+    rows = _align(handle, "late first. early second.", "en", start=1.0, end=10.0)
 
     assert rows is not None
     assert [r["text"] for r in rows] == ["late", "first.", "early", "second."]
 
 
 def test_spec_addon_013_rows_outside_the_window_are_dropped_from_every_sentence(
-    monkeypatch,
+    env,  # noqa: F811
 ):
-    _install(
-        monkeypatch,
+    handle = _install(
+        env,
         [
             _words(("before", 0.2, 0.8), ("inside.", 1.2, 1.8)),
             _words(("also", 3.0, 3.5), ("after.", 4.8, 5.4)),
@@ -148,7 +153,7 @@ def test_spec_addon_013_rows_outside_the_window_are_dropped_from_every_sentence(
         "en",
     )
 
-    rows = _align("before inside. also after.", "en", start=1.0, end=5.0)
+    rows = _align(handle, "before inside. also after.", "en", start=1.0, end=5.0)
 
     assert rows is not None
     assert [r["text"] for r in rows] == ["inside.", "also"]
@@ -156,10 +161,10 @@ def test_spec_addon_013_rows_outside_the_window_are_dropped_from_every_sentence(
 
 
 def test_spec_addon_013_untimed_token_at_a_sentence_start_sits_in_the_gap_between_sentences(
-    monkeypatch,
+    env,  # noqa: F811
 ):
-    _install(
-        monkeypatch,
+    handle = _install(
+        env,
         [
             _words(("we", 1.0, 1.5), ("walked.", 1.5, 2.0)),
             {"words": [{"word": "3"}, {"word": "km", "start": 4.0, "end": 4.5}]},
@@ -167,7 +172,7 @@ def test_spec_addon_013_untimed_token_at_a_sentence_start_sits_in_the_gap_betwee
         "en",
     )
 
-    rows = _align("we walked. 3 km", "en", start=0.0, end=10.0)
+    rows = _align(handle, "we walked. 3 km", "en", start=0.0, end=10.0)
 
     assert rows is not None
     assert [r["text"] for r in rows] == ["we", "walked.", "3", "km"]

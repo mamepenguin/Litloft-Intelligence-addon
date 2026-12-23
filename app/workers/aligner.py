@@ -1,39 +1,55 @@
-"""Forced alignment wrapper for the refine worker.
+"""Forced alignment client for the refine and follow-up workers.
 
-Wraps WhisperX's wav2vec2-based ``align()`` so that ``refine`` can
-replace time-proportional word timestamp allocation with acoustic
-alignment. Called from ``refine.realign_words_for_chunk`` after the
-LLM has rewritten a chunk's text.
-
-Model state is module-level, keyed by language code, and explicitly
-released via :func:`release_all` at refine-job completion — per-language
-wav2vec2 models are ~1 GB and we don't want them resident between jobs.
+Alignment runs in a helper process that owns the wav2vec2 models and the
+decoded waveforms. This module sends the helper its requests, keeps the
+server-side post-processing of WhisperX's segments, and counts the jobs
+that hold the helper.
 """
 
 from __future__ import annotations
 
 import logging
+import sys
 import threading
-from collections import OrderedDict
+import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Iterator
 
 import app.config as config
+from app.helpers.align_manager import AlignHelperManager
 
 logger = logging.getLogger(__name__)
 
-_lock = threading.Lock()
-# LRU-capped so pathological language diversity can't pin unbounded
-# memory (each wav2vec2 model is ~1 GB). OrderedDict preserves insertion
-# order; move_to_end marks recent use; popitem(last=False) evicts LRU.
-_MODEL_CACHE_MAX = 2
-_align_models: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
-_waveform_cache: dict[str, Any] = {}
-# Reference counter: folder-batch refine can fan out multiple parallel
-# _run_refine_job tasks; we want to release the wav2vec2 model only
-# after the **last** one finishes, not whenever any one ends (that
-# would thrash the ~1 GB model reload across concurrent jobs).
+_ALIGN_TIMEOUT = 120.0
+_WINDOW_BUDGET_SECONDS = 150.0
+_LOCK_WAIT_SECONDS = 10.0
+_IDLE_LINGER_SECONDS = 60.0
+
+_manager: AlignHelperManager | None = None
+_manager_lock = threading.Lock()
+_closed = False
+
+_state_lock = threading.Lock()
 _active_jobs: int = 0
+_last_request_at: float = 0.0
+_last_job_exit_at: float = 0.0
+
+_budget = threading.local()
+
+
+class AlignerUnavailable(Exception):
+    """The alignment helper cannot serve a request now."""
+
+
+@dataclass(frozen=True)
+class WaveformHandle:
+    """What ``load_waveform`` returns: the path, its length and the helper that loaded it."""
+
+    path: str
+    seconds: float
+    helper_number: int
+
 
 # Scripts without whitespace word boundaries — align on characters so
 # the resulting TranscriptWord rows match the existing CJK-char grid
@@ -100,148 +116,208 @@ def _normalise_lang(language: str) -> str:
     return _ISO639_2_TO_1.get(code, code)
 
 
-def _load_align_model(language: str) -> tuple[Any, Any] | None:
-    """Lazy-load the wav2vec2 alignment model for ``language``.
-
-    Returns ``None`` when the language is unsupported by WhisperX or
-    the load fails for any other reason (network, OOM, missing model).
-    """
-    _, loaded = _load_align_model_detailed(language)
-    return loaded
-
-
-def _load_align_model_detailed(
-    language: str,
-) -> tuple[str, tuple[Any, Any] | None]:
-    """Load a model and name why it did not load.
-
-    ``unsupported`` is WhisperX's own ``ValueError`` for a language with
-    no alignment model; every other failure is ``load_failed`` and may be
-    retried.
-    """
-    lang = _normalise_lang(language)
-    if not lang:
-        return "unsupported", None
-
-    with _lock:
-        cached = _align_models.get(lang)
-        if cached is not None:
-            _align_models.move_to_end(lang)
-            return "aligned", cached
-        try:
-            import whisperx
-
-            model_dir = str(config.settings.model_cache_dir)
-            logger.info("aligner: loading wav2vec2 model lang=%s", lang)
-            model, metadata = whisperx.load_align_model(
-                language_code=lang,
-                device="cpu",
-                model_dir=model_dir,
-            )
-            while len(_align_models) >= _MODEL_CACHE_MAX:
-                evicted_lang, _ = _align_models.popitem(last=False)
-                logger.info(
-                    "aligner: evicting LRU model lang=%s (cap=%d)",
-                    evicted_lang, _MODEL_CACHE_MAX,
-                )
-            _align_models[lang] = (model, metadata)
-            return "aligned", (model, metadata)
-        except ValueError as e:
-            logger.warning(
-                "aligner: no alignment model for lang=%s (%s)", lang, e
-            )
-            return "unsupported", None
-        except Exception as e:
-            logger.warning(
-                "aligner: load_align_model failed lang=%s (%s)", lang, e
-            )
-            return "load_failed", None
+def _default_command() -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "app.helpers.align",
+        "--cache-dir",
+        str(config.settings.model_cache_dir),
+        "--backend",
+        "app.helpers.align_model",
+    ]
 
 
-def load_waveform(file_path: str) -> Any | None:
-    """Load a 16 kHz mono waveform once per refine job.
-
-    Cached on ``file_path`` so a single audio/video file is decoded at
-    most once regardless of chunk count. Returns ``None`` when the
-    file is missing or ffmpeg decoding fails — callers must treat
-    that as the signal to skip alignment for every chunk of the file.
-    """
-    cached = _waveform_cache.get(file_path)
-    if cached is not None:
-        return cached
-    try:
-        import whisperx
-
-        waveform = whisperx.load_audio(file_path)
-    except Exception as e:
-        logger.warning("aligner: load_audio failed for %s (%s)", file_path, e)
+def _get_manager() -> AlignHelperManager | None:
+    global _manager
+    manager = _manager
+    if manager is not None:
+        return manager
+    if _closed:
         return None
-    _waveform_cache[file_path] = waveform
-    return waveform
+    with _manager_lock:
+        if _manager is not None:
+            return _manager
+        if _closed:
+            return None
+        _manager = AlignHelperManager(command=_default_command())
+        return _manager
 
 
-def align_segment(
-    waveform: Any,
+def reset() -> None:
+    """Reopen the module for a new server lifespan."""
+    global _closed, _active_jobs, _last_request_at, _last_job_exit_at
+    with _state_lock:
+        _closed = False
+        _active_jobs = 0
+        _last_request_at = 0.0
+        _last_job_exit_at = 0.0
+
+
+def shutdown() -> None:
+    """Close the module and stop the helper manager if one exists."""
+    global _closed, _manager
+    with _manager_lock:
+        _closed = True
+        manager = _manager
+        _manager = None
+        if manager is not None:
+            manager.shutdown()
+
+
+def is_closed() -> bool:
+    """Whether the module is closed until the next reset()."""
+    return _closed
+
+
+def _current_clock():
+    manager = _manager
+    if manager is not None:
+        clock = getattr(manager, "clock", None)
+        if callable(clock):
+            return clock
+    return time.monotonic
+
+
+def _now(manager: Any = None) -> float:
+    target = manager if manager is not None else _manager
+    if target is not None:
+        clock = getattr(target, "clock", None)
+        if callable(clock):
+            try:
+                return float(clock())
+            except Exception:
+                pass
+    return time.monotonic()
+
+
+def _stamp_request(manager: Any = None) -> None:
+    global _last_request_at
+    with _state_lock:
+        _last_request_at = _now(manager)
+
+
+def _stamp_result(manager: Any, result: Any) -> None:
+    if getattr(result, "status", None) in ("reply", "failed", "timed_out"):
+        _stamp_request(manager)
+
+
+def _prepare_languages(languages: Any) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for language in languages or ():
+        code = _normalise_lang(language)
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        out.append(code)
+    return out
+
+
+def load_waveform(path: str, languages: Any = ()) -> WaveformHandle | None:
+    """Load ``path`` into the helper and prepare the given languages.
+
+    Returns a small handle, or ``None`` when the helper reports the audio
+    cannot be read. Raises :class:`AlignerUnavailable` when the helper
+    cannot serve (cannot start, is in back-off, closed, died, killed or
+    timed out during the ``load`` or a ``prepare``).
+    """
+    if _closed:
+        raise AlignerUnavailable("alignment helper unavailable: closed")
+    manager = _get_manager()
+    if manager is None:
+        raise AlignerUnavailable("alignment helper unavailable: closed")
+
+    result = manager.load(path, allow_start=True)
+    _stamp_result(manager, result)
+    if result.status == "reply":
+        reply = result.reply or {}
+        event = reply.get("event")
+        if event == "loaded":
+            seconds = float(reply.get("seconds", 0.0))
+            helper_number = result.helper_number
+            if helper_number is None:
+                helper_number = getattr(manager, "helper_number", 0)
+            handle = WaveformHandle(
+                path=path,
+                seconds=seconds,
+                helper_number=int(helper_number),
+            )
+        else:
+            return None
+    else:
+        raise AlignerUnavailable(
+            f"alignment helper unavailable during load: {result.status}"
+            + (f" ({result.reason})" if result.reason else "")
+        )
+
+    for language in _prepare_languages(languages):
+        prep = manager.prepare(language, allow_start=True)
+        _stamp_result(manager, prep)
+        if prep.status == "reply":
+            continue
+        raise AlignerUnavailable(
+            f"alignment helper unavailable during prepare: {prep.status}"
+            + (f" ({prep.reason})" if prep.reason else "")
+        )
+    return handle
+
+
+def is_loaded(handle: Any) -> bool:
+    """Whether ``handle``'s helper is alive, holds its path, and started it."""
+    if _closed or handle is None:
+        return False
+    path = getattr(handle, "path", None)
+    helper_number = getattr(handle, "helper_number", None)
+    if path is None or helper_number is None:
+        return False
+    manager = _manager
+    if manager is None:
+        return False
+    return bool(manager.is_loaded(path, helper_number))
+
+
+@contextmanager
+def window_budget() -> Iterator[None]:
+    """Share one 150 second alignment budget across align_segment calls on this thread."""
+    prev_active = getattr(_budget, "active", False)
+    prev_deadline = getattr(_budget, "deadline", None)
+    prev_broken = getattr(_budget, "broken", False)
+    clock = _current_clock()
+    _budget.active = True
+    _budget.deadline = clock() + _WINDOW_BUDGET_SECONDS
+    _budget.broken = False
+    try:
+        yield
+    finally:
+        _budget.active = prev_active
+        _budget.deadline = prev_deadline
+        _budget.broken = prev_broken
+
+
+def _segments_to_items(segments: Any, key: str) -> list[Any]:
+    items: list[Any] = []
+    for seg in segments or []:
+        if isinstance(seg, dict):
+            entries = seg.get(key) or []
+        elif isinstance(seg, (list, tuple)):
+            entries = seg
+        else:
+            entries = []
+        if isinstance(entries, (list, tuple)):
+            items.extend(entries)
+    return items
+
+
+def _build_units(
+    segments: Any,
+    *,
     chunk_start: float,
     chunk_end: float,
-    text: str,
-    language: str,
-) -> list[dict] | None:
-    """Forced-align ``text`` against the audio inside ``[chunk_start, chunk_end]``.
-
-    Returns a list of ``{"text", "timestamp_start", "timestamp_end"}``
-    dicts in the same absolute-seconds timeline the caller passed in,
-    or ``None`` on any failure. CJK languages receive character-level
-    rows (matching the existing char grid in ``transcript_words``);
-    everything else receives word-level rows.
-    """
-    if waveform is None or not text or not text.strip():
-        return None
-    if chunk_end <= chunk_start:
-        return None
-
-    loaded = _load_align_model(language)
-    if loaded is None:
-        return None
-    model, metadata = loaded
-    lang = _normalise_lang(language)
-    want_chars = lang in _CJK_LANGS
-
-    try:
-        import whisperx
-
-        transcript = [{
-            "start": float(chunk_start),
-            "end": float(chunk_end),
-            "text": text,
-        }]
-        result = whisperx.align(
-            transcript=transcript,
-            model=model,
-            align_model_metadata=metadata,
-            audio=waveform,
-            device="cpu",
-            return_char_alignments=want_chars,
-        )
-    except Exception as e:
-        logger.warning(
-            "aligner: align failed lang=%s (%s)", lang, type(e).__name__
-        )
-        return None
-
-    segments = result.get("segments") if isinstance(result, dict) else None
-    if not segments:
-        return None
-
-    # WhisperX splits the text into sentences (NLTK Punkt) and returns one
-    # segment per sentence.
+    want_chars: bool,
+) -> list[dict]:
     key = "chars" if want_chars else "words"
-    items = [
-        item
-        for seg in segments
-        if isinstance(seg, dict)
-        for item in (seg.get(key) or [])
-    ]
+    items = _segments_to_items(segments, key)
 
     # First pass: collect tokens with raw timestamps. Punctuation and
     # other chars outside wav2vec2's phoneme vocabulary come through
@@ -318,55 +394,117 @@ def align_segment(
             "timestamp_end": te,
         })
 
-    return units or None
+    return units
 
 
-@contextmanager
-def decode_span(file_path: str, start: float, end: float) -> Any | None:
-    """Decode only ``[start, end]`` of ``file_path`` at 16 kHz mono.
+def align_segment(
+    waveform: Any,
+    chunk_start: float,
+    chunk_end: float,
+    text: str,
+    language: str,
+) -> list[dict] | None:
+    """Forced-align ``text`` against the audio inside ``[chunk_start, chunk_end]``.
 
-    Refine loads the whole file once because it aligns many windows; a
-    single utterance's follow-up alignment decodes only its span. The
-    result deliberately does not enter the per-path waveform cache.
+    Returns a list of ``{"text", "timestamp_start", "timestamp_end"}``
+    dicts in the same absolute-seconds timeline the caller passed in,
+    or ``None`` on any failure or skip. Never starts a helper and never
+    decodes audio.
     """
-    import os
-    import subprocess
-    import tempfile
-
-    if end <= start:
+    if not (language or "").strip():
         return None
-    handle = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    handle.close()
-    try:
-        proc = subprocess.run(
-            [
-                "ffmpeg", "-v", "error", "-y",
-                "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
-                "-i", file_path, "-ar", "16000", "-ac", "1",
-                "-f", "wav", handle.name,
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            logger.warning(
-                "aligner: span decode failed for %s (%s)",
-                file_path, proc.stderr.decode("utf-8", "replace")[:200],
-            )
+    if not text or not text.strip():
+        return None
+    if chunk_end <= chunk_start:
+        return None
+    if waveform is None:
+        return None
+
+    lang = _normalise_lang(language)
+    if not lang:
+        return None
+    path = getattr(waveform, "path", None)
+    helper_number = getattr(waveform, "helper_number", None)
+    if path is None or helper_number is None:
+        return None
+
+    in_block = bool(getattr(_budget, "active", False))
+    clock = _current_clock()
+    now = float(clock())
+    if in_block:
+        deadline = float(getattr(_budget, "deadline", now))
+        broken = bool(getattr(_budget, "broken", False))
+    else:
+        deadline = now + _WINDOW_BUDGET_SECONDS
+        broken = False
+
+    def _mark_broken() -> None:
+        if in_block:
+            _budget.broken = True
+
+    if broken:
+        logger.warning("aligner gone: helper was lost earlier in this window")
+        return None
+    budget_left = deadline - now
+    if budget_left <= 0:
+        logger.warning("aligner busy: window alignment budget spent")
+        return None
+
+    manager = _manager
+    if _closed or manager is None:
+        logger.warning("aligner gone: no alignment helper is alive")
+        return None
+    if not manager.is_loaded(path, int(helper_number)):
+        logger.warning("aligner gone: helper does not hold this file")
+        return None
+
+    now = float(clock())
+    budget_left = deadline - now
+    if budget_left <= 0:
+        logger.warning("aligner busy: window alignment budget spent")
+        return None
+    lock_wait = min(_LOCK_WAIT_SECONDS, budget_left)
+    timeout = min(_ALIGN_TIMEOUT, budget_left)
+    want_chars = lang in _CJK_LANGS
+
+    result = manager.align(
+        path=path,
+        span=None,
+        chunk_start=float(chunk_start),
+        chunk_end=float(chunk_end),
+        text=text,
+        language=lang,
+        chars=want_chars,
+        timeout=timeout,
+        allow_start=False,
+        lock_timeout=lock_wait,
+    )
+    _stamp_result(manager, result)
+
+    if result.status == "reply":
+        reply = result.reply or {}
+        if reply.get("event") != "aligned":
             return None
-        import whisperx
-
-        return whisperx.load_audio(handle.name)
-    except Exception as e:
-        logger.warning(
-            "aligner: span decode failed for %s (%s)", file_path, e
+        units = _build_units(
+            reply.get("segments") or [],
+            chunk_start=float(chunk_start),
+            chunk_end=float(chunk_end),
+            want_chars=want_chars,
         )
+        return units or None
+    if result.status == "busy":
+        logger.warning("aligner busy: request lock wait timed out")
         return None
-    finally:
-        try:
-            os.unlink(handle.name)
-        except OSError:
-            pass
+    if result.status == "timed_out":
+        _mark_broken()
+        logger.warning("aligner gone: alignment request timed out")
+        return None
+    if result.status == "failed":
+        _mark_broken()
+        logger.warning("aligner gone: alignment helper exited during a request")
+        return None
+    logger.warning("aligner gone: alignment helper unavailable (%s)", result.status)
+    return None
 
 
 def align_span(
@@ -376,57 +514,97 @@ def align_span(
     text: str,
     language: str,
 ) -> tuple[str, list[dict] | None]:
-    """Align one utterance's text, decoding only its span.
+    """Align one utterance's text, with the helper decoding only its span.
 
     Returns ``(outcome, units)`` where ``outcome`` is ``aligned``,
-    ``unsupported`` (no model for the language), ``load_failed`` (the
-    model could not be loaded), ``unreachable`` (the audio could not be
-    read) or ``no_result`` (alignment returned nothing). Only
-    ``load_failed`` and ``unreachable`` are worth retrying.
+    ``unsupported``, ``load_failed``, ``unreachable``, ``no_result`` or
+    ``unavailable``.
     """
     if not (language or "").strip():
         return "unsupported", None
-    outcome, loaded = _load_align_model_detailed(language)
-    if loaded is None:
-        return outcome, None
-    waveform = decode_span(file_path, start, end)
-    if waveform is None:
-        return "unreachable", None
-    units = align_segment(
-        waveform=waveform,
-        chunk_start=0.0,
-        chunk_end=end - start,
-        text=text,
-        language=language,
-    )
-    if not units:
+    if not text or not text.strip():
         return "no_result", None
-    shifted = [
-        {
-            "text": unit["text"],
-            "timestamp_start": min(
-                max(float(unit["timestamp_start"]) + start, start), end
-            ),
-            "timestamp_end": min(
-                max(float(unit["timestamp_end"]) + start, start), end
-            ),
-        }
-        for unit in units
-    ]
-    return "aligned", shifted
+    if end <= start:
+        return "unreachable", None
+
+    lang = _normalise_lang(language)
+    if not lang:
+        return "unsupported", None
+
+    if _closed:
+        return "unavailable", None
+    manager = _get_manager()
+    if manager is None:
+        return "unavailable", None
+    want_chars = lang in _CJK_LANGS
+
+    if not manager.is_prepared(lang):
+        prepared = manager.prepare(lang, allow_start=True)
+        _stamp_result(manager, prepared)
+        if prepared.status == "reply":
+            reply = prepared.reply or {}
+            event = reply.get("event")
+            if event != "prepared":
+                if event == "outcome":
+                    outcome = reply.get("outcome")
+                    return (outcome if isinstance(outcome, str) else "load_failed"), None
+                return "load_failed", None
+        elif prepared.status in ("failed", "timed_out"):
+            return "load_failed", None
+        elif prepared.status == "closed":
+            return "unavailable", None
+        else:
+            return "unavailable", None
+
+    result = manager.align(
+        path=file_path,
+        span=[float(start), float(end)],
+        chunk_start=0.0,
+        chunk_end=float(end) - float(start),
+        text=text,
+        language=lang,
+        chars=want_chars,
+        allow_start=True,
+    )
+    _stamp_result(manager, result)
+
+    if result.status == "reply":
+        reply = result.reply or {}
+        event = reply.get("event")
+        if event == "aligned":
+            units = _build_units(
+                reply.get("segments") or [],
+                chunk_start=0.0,
+                chunk_end=float(end) - float(start),
+                want_chars=want_chars,
+            )
+            if not units:
+                return "no_result", None
+            shifted = [
+                {
+                    "text": unit["text"],
+                    "timestamp_start": min(
+                        max(float(unit["timestamp_start"]) + start, start), end
+                    ),
+                    "timestamp_end": min(
+                        max(float(unit["timestamp_end"]) + start, start), end
+                    ),
+                }
+                for unit in units
+            ]
+            return "aligned", shifted
+        if event == "outcome":
+            outcome = reply.get("outcome")
+            return (outcome if isinstance(outcome, str) else "no_result"), None
+        return "no_result", None
+    if result.status in ("failed", "timed_out"):
+        return "load_failed", None
+    return "unavailable", None
 
 
 @contextmanager
 def job_scope() -> Iterator[None]:
-    """Ref-counted scope for a refine job.
-
-    Pair entry/exit so wav2vec2 models stay resident across parallel
-    folder-batch jobs and release once all exit (normal, exception, or
-    asyncio cancellation — all of which drive ``__exit__``). Prefer
-    this over raw :func:`acquire_job` / :func:`release_job` so the
-    release cannot be skipped by an early return / unanticipated
-    exception path.
-    """
+    """Ref-counted scope for a refine job or a follow-up item."""
     acquire_job()
     try:
         yield
@@ -438,61 +616,53 @@ def job_scope() -> Iterator[None]:
 
 
 def acquire_job() -> None:
-    """Mark the start of a refine job using the aligner.
-
-    Pair with :func:`release_job` in a ``try/finally`` block. Multiple
-    concurrent jobs share one loaded wav2vec2 model; the model is only
-    freed after the last outstanding job calls :func:`release_job`.
-    """
+    """Mark the start of work that holds the alignment helper."""
     global _active_jobs
-    with _lock:
+    with _state_lock:
         _active_jobs += 1
 
 
 def release_job() -> None:
-    """Mark the end of a refine job and, if last, free loaded models.
+    """Mark the end of work that holds the alignment helper.
 
-    ~1 GB per language model, so we don't keep them warm between
-    batches — refine is manual / on-index-tail and rare enough that
-    the reload cost is acceptable. Safe to call unpaired (bottoms out
-    at 0).
+    When the count falls to 0 the time is stamped and an idle helper is
+    sent ``release`` under the manager's state lock; nothing in the
+    server is freed.
     """
-    global _active_jobs, _align_models, _waveform_cache
-    do_release = False
-    with _lock:
+    global _active_jobs, _last_job_exit_at
+    with _state_lock:
         _active_jobs -= 1
         if _active_jobs <= 0:
             _active_jobs = 0
-            if _align_models or _waveform_cache:
-                logger.info(
-                    "aligner: releasing %d model(s)", len(_align_models)
-                )
-                _align_models = OrderedDict()
-                _waveform_cache = {}
-                do_release = True
-    if do_release:
-        import gc
-
-        from app.utils.memory import malloc_trim
-
-        gc.collect()
-        malloc_trim()
+            _last_job_exit_at = _now()
+    manager = _manager
+    if manager is None or _closed:
+        return
+    try:
+        manager.release_if_idle(lambda: _active_jobs == 0)
+    except TypeError:
+        manager.release_if_idle()
 
 
 def release_all() -> None:
-    """Force-release every loaded align model and waveform (test hook).
-
-    Production code should use :func:`release_job` instead so the
-    reference counter stays consistent. This exists mainly so tests
-    can reset module state between runs.
-    """
-    global _align_models, _waveform_cache, _active_jobs
-    with _lock:
-        if _align_models:
-            logger.info("aligner: force-releasing %d model(s)", len(_align_models))
-        _align_models = OrderedDict()
-        _waveform_cache = {}
+    """Zero the job count and time stamps (test hook)."""
+    global _active_jobs, _last_request_at, _last_job_exit_at
+    with _state_lock:
         _active_jobs = 0
-    import gc
+        _last_request_at = 0.0
+        _last_job_exit_at = 0.0
 
-    gc.collect()
+
+def check_idle_unload() -> None:
+    """Stop the helper when no job holds it and it has lingered past 60 seconds."""
+    manager = _manager
+    if manager is None or _closed:
+        return
+    with _state_lock:
+        if _active_jobs > 0:
+            return
+        last = max(_last_request_at, _last_job_exit_at)
+    now = _now(manager)
+    if now - last <= _IDLE_LINGER_SECONDS:
+        return
+    manager.stop_if_idle()

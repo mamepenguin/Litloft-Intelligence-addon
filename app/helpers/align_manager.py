@@ -514,8 +514,10 @@ class AlignHelperManager:
         finally:
             child.write_lock.release()
 
-    def release_if_idle(self) -> bool:
+    def release_if_idle(self, should_release=None) -> bool:
         with self._state_lock:
+            if should_release is not None and not should_release():
+                return False
             if self._state != "idle" or self._active_requests:
                 return False
             child = self._child
@@ -563,6 +565,7 @@ class AlignHelperManager:
                 self._prepared_languages.clear()
             if child is not None:
                 started = self._clock()
+                real_started = time.monotonic()
                 stop_sent = was_idle
                 if was_idle:
                     self._send_stop(child)
@@ -570,6 +573,8 @@ class AlignHelperManager:
                     if child.proc.poll() is not None:
                         break
                     if self._clock() - started >= SHUTDOWN_GRACE:
+                        break
+                    if time.monotonic() - real_started >= SHUTDOWN_GRACE:
                         break
                     if not stop_sent and child.watched_reply.is_set():
                         self._send_stop(child)

@@ -1,14 +1,15 @@
 """Shared rig for the refine-alignment acceptance tests (SPEC-ADDON-127, SPEC-ADDON-128).
 
-A fake ``whisperx`` stands in for the model: it raises ``ValueError`` for a language it has
-no alignment model for (as the real one does) and aligns by spreading the text evenly over
-the segment it is given. The refine job itself runs for real against a temp SQLite DB.
+A fake alignment manager stands in for the helper process: it raises ``ValueError`` for a language
+it has no alignment model for (as WhisperX does) and aligns by spreading the text evenly over the
+segment it is given. The refine job itself runs for real against a temp SQLite DB.
 """
 
 from __future__ import annotations
 
 import sys
-import types
+import time
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
@@ -22,6 +23,8 @@ for _mod in ("torch", "sentence_transformers", "faster_whisper", "sqlite_vec"):
         sys.modules[_mod] = MagicMock()
 
 from app.database import Base  # noqa: E402
+from app.helpers.align import _reduce_segments  # noqa: E402
+from app.helpers.align_manager import RequestResult  # noqa: E402
 from app.models import IndexedFile, KeptOriginal, TranscriptChunk, TranscriptWord  # noqa: E402
 from app.workers import aligner, refine  # noqa: E402
 from tests.llm_helpers import resolved_with  # noqa: E402
@@ -108,16 +111,196 @@ class FakeWhisperX:
                               "chars": chars, "words": words}]}
 
 
+class FakeAlignManager:
+    """In-process stand-in for ``AlignHelperManager`` over a :class:`FakeWhisperX`."""
+
+    def __init__(self, fake: FakeWhisperX) -> None:
+        self.fake = fake
+        self._alive = True
+        self._state = "absent"
+        self._next_id = 0
+        self._helper_number = 1
+        self.loaded_paths: set[str] = set()
+        self.prepared: set[str] = set()
+        self.waveforms: dict[str, object] = {}
+        self.models: OrderedDict[str, object] = OrderedDict()
+        self.command = ["fake-align-helper"]
+
+    @property
+    def state(self) -> str:
+        return self._state if self._alive else "closed"
+
+    @property
+    def clock(self):
+        return time.monotonic
+
+    @property
+    def helper_number(self) -> int:
+        return self._helper_number
+
+    def _next(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    def _reply(self, event: dict) -> RequestResult:
+        return RequestResult(
+            "reply",
+            reply={"id": self._next(), **event},
+            helper_number=self._helper_number,
+        )
+
+    def _get_model(self, language: str):
+        if language in self.models:
+            self.models.move_to_end(language)
+            return self.models[language]
+        model = self.fake.load_align_model(
+            language_code=language, device="cpu", model_dir=None
+        )
+        self.models[language] = model
+        while len(self.models) > 2:
+            self.models.popitem(last=False)
+        return model
+
+    def is_loaded(self, path: str, helper_number: int) -> bool:
+        return (
+            self._alive
+            and self._state in ("idle", "busy")
+            and helper_number == self._helper_number
+            and path in self.loaded_paths
+        )
+
+    def is_prepared(self, language: str, helper_number: int | None = None) -> bool:
+        if not self._alive:
+            return False
+        if helper_number is not None and helper_number != self._helper_number:
+            return False
+        return language in self.prepared
+
+    def load(self, path: str, *, timeout=None, allow_start=True, lock_timeout=None):
+        if not self._alive:
+            return RequestResult("closed")
+        self._state = "idle"
+        try:
+            samples = self.fake.load_audio(path)
+        except Exception:
+            self.loaded_paths.discard(path)
+            self.waveforms.pop(path, None)
+            return self._reply({"event": "outcome", "outcome": "unreachable"})
+        self.waveforms[path] = samples
+        self.loaded_paths.add(path)
+        return self._reply({
+            "event": "loaded",
+            "seconds": len(samples) / 16000.0,
+        })
+
+    def prepare(self, language: str, *, timeout=None, allow_start=True, lock_timeout=None):
+        if not self._alive:
+            return RequestResult("closed")
+        self._state = "idle"
+        try:
+            self._get_model(language)
+        except ValueError:
+            self.prepared.discard(language)
+            return self._reply({"event": "outcome", "outcome": "unsupported"})
+        except Exception:
+            self.prepared.discard(language)
+            return self._reply({"event": "outcome", "outcome": "load_failed"})
+        self.prepared.add(language)
+        return self._reply({"event": "prepared"})
+
+    def align(
+        self,
+        *,
+        path: str,
+        span,
+        chunk_start: float,
+        chunk_end: float,
+        text: str,
+        language: str,
+        chars: bool,
+        timeout=None,
+        allow_start=True,
+        lock_timeout=None,
+    ):
+        if not self._alive:
+            return RequestResult("closed")
+        self._state = "busy"
+        if span is None:
+            if path not in self.loaded_paths:
+                self._state = "idle"
+                return self._reply({"event": "outcome", "outcome": "unreachable"})
+            audio = self.waveforms[path]
+            start, end = float(chunk_start), float(chunk_end)
+        else:
+            try:
+                audio = self.fake.load_audio(path)
+            except Exception:
+                self._state = "idle"
+                return self._reply({"event": "outcome", "outcome": "unreachable"})
+            start = 0.0
+            end = float(span[1]) - float(span[0])
+        try:
+            model = self._get_model(language)
+        except ValueError:
+            self._state = "idle"
+            return self._reply({"event": "outcome", "outcome": "unsupported"})
+        except Exception:
+            self._state = "idle"
+            return self._reply({"event": "outcome", "outcome": "load_failed"})
+        try:
+            result = self.fake.align(
+                transcript=[{"start": start, "end": end, "text": text}],
+                model=model,
+                align_model_metadata=model,
+                audio=audio,
+                device="cpu",
+                return_char_alignments=bool(chars),
+            )
+        except Exception as exc:
+            self._state = "idle"
+            return self._reply({"event": "error", "message": str(exc)})
+        self._state = "idle"
+        segments = result.get("segments") if isinstance(result, dict) else None
+        return self._reply({
+            "event": "aligned",
+            "segments": _reduce_segments(segments or [], bool(chars)),
+        })
+
+    def release_if_idle(self, should_release=None) -> bool:
+        if should_release is not None and not should_release():
+            return False
+        if not self._alive or self._state != "idle":
+            return False
+        self.loaded_paths.clear()
+        self.prepared.clear()
+        self.waveforms.clear()
+        self.models.clear()
+        return True
+
+    def stop_if_idle(self) -> None:
+        if self._alive and self._state == "idle":
+            self._state = "absent"
+
+    def check_idle(self, timeout: float) -> None:
+        return None
+
+    def shutdown(self) -> None:
+        self._alive = False
+        self._state = "closed"
+        self.loaded_paths.clear()
+        self.prepared.clear()
+        self.waveforms.clear()
+        self.models.clear()
+
+
 def install_whisperx(monkeypatch, **kwargs) -> FakeWhisperX:
     import app.config as app_config
 
     fake = FakeWhisperX(**kwargs)
-    module = types.ModuleType("whisperx")
-    module.load_audio = fake.load_audio
-    module.load_align_model = fake.load_align_model
-    module.align = fake.align
-    monkeypatch.setitem(sys.modules, "whisperx", module)
+    manager = FakeAlignManager(fake)
     monkeypatch.setattr(app_config, "validate_file_path", lambda *a, **k: True)
+    monkeypatch.setattr(aligner, "_manager", manager)
+    aligner.reset()
     aligner.release_all()
     return fake
 

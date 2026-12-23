@@ -22,9 +22,10 @@ def _clean_aligner():
 
 
 def _segment(language, text=JA_TEXT):
+    handle = aligner.load_waveform("/fake/talk.mp4")
     try:
         return aligner.align_segment(
-            waveform=object(), chunk_start=0.0, chunk_end=5.0, text=text, language=language
+            handle, chunk_start=0.0, chunk_end=5.0, text=text, language=language
         )
     except Exception as exc:  # noqa: BLE001 - the failure is what is being asserted on
         pytest.fail(f"align_segment({language!r}) raised {exc!r}")

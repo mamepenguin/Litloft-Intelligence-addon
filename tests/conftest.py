@@ -155,6 +155,16 @@ def _reopen_blip_module():
     blip.reset()
 
 
+@pytest.fixture(autouse=True)
+def _reopen_aligner_module():
+    """A lifespan that ended closes ``app.workers.aligner`` for the process."""
+    from app.workers import aligner
+
+    aligner.reset()
+    yield
+    aligner.reset()
+
+
 @pytest.fixture()
 def use_llm(monkeypatch):
     """Make ``llm_routing.resolve`` hand out ``client`` (or ``result``).
