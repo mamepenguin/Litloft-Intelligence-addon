@@ -759,21 +759,24 @@ async def _run_refine_job(
                 session.query(
                     TranscriptWord.timestamp_start,
                     TranscriptWord.timestamp_end,
+                    TranscriptWord.language,
                 )
                 .filter(TranscriptWord.file_id == file_id)
+                .order_by(TranscriptWord.timestamp_start, TranscriptWord.id)
                 .all()
             )
             snapshots = []
             for r in rows:
-                if r.corrected_at is not None:
-                    has_words = any(
-                        start >= r.timestamp_start and end <= r.timestamp_end
-                        for start, end in words
-                    )
-                    if not has_words:
-                        # A corrected utterance whose alignment failed
-                        # has no word rows; Refine must not rewrite it.
-                        continue
+                chunk_words = [
+                    (start, end, language)
+                    for start, end, language in words
+                    if start >= r.timestamp_start and end <= r.timestamp_end
+                ]
+                has_words = bool(chunk_words)
+                if r.corrected_at is not None and not has_words:
+                    # A corrected utterance whose alignment failed has no
+                    # word rows; Refine must not rewrite it.
+                    continue
                 snapshots.append(
                     SimpleNamespace(
                         id=int(r.id),
@@ -784,6 +787,8 @@ async def _run_refine_job(
                         refined_model=None,
                         timestamp_start=r.timestamp_start,
                         timestamp_end=r.timestamp_end,
+                        has_words=has_words,
+                        word_language=(chunk_words[0][2] or "") if has_words else "",
                     )
                 )
             file_row = (
@@ -854,14 +859,39 @@ async def _run_refine_job(
     aligned_total = 0
     aligner_skipped_total = 0
 
-    # ``job_scope`` ref-counts the wav2vec2 model cache across parallel
-    # folder-batch jobs and releases it (plus waveform cache) once the
-    # last scope exits — on normal return, exception, or cancellation.
+    languages: list[str] = []
+    seen_languages: set[str] = set()
+    for snap in snapshots:
+        if not snap.has_words:
+            continue
+        code = aligner._normalise_lang(snap.word_language)
+        if not code or code in seen_languages:
+            continue
+        seen_languages.add(code)
+        languages.append(code)
+        if len(languages) >= 2:
+            break
+
+    # ``job_scope`` ref-counts the aligner across parallel folder-batch
+    # jobs and follow-up items and releases it once the last scope exits
+    # — on normal return, exception, or cancellation.
     try:
         with aligner.job_scope():
-            waveform: Any = None
-            if audio_path and validate_file_path(audio_path):
-                waveform = await asyncio.to_thread(aligner.load_waveform, audio_path)
+            handle: Any = None
+            if (
+                any(s.has_words for s in snapshots)
+                and audio_path
+                and validate_file_path(audio_path)
+            ):
+                try:
+                    handle = await asyncio.to_thread(
+                        aligner.load_waveform, audio_path, languages
+                    )
+                except aligner.AlignerUnavailable as e:
+                    raise aligner.AlignerUnavailable(
+                        f"aligner unavailable: {e}"
+                    ) from e
+            reloads = 0
 
             for offset in range(0, total, WINDOW_SIZE):
                 window = snapshots[offset : offset + WINDOW_SIZE]
@@ -875,6 +905,23 @@ async def _run_refine_job(
 
                 refined_window = [s for s in window if s.text_refined_at is not None]
                 if refined_window:
+                    if handle is not None and any(
+                        s.has_words for s in refined_window
+                    ):
+                        if not aligner.is_loaded(handle):
+                            if reloads >= 3:
+                                raise aligner.AlignerUnavailable(
+                                    "aligner unavailable: reload limit reached"
+                                )
+                            reloads += 1
+                            try:
+                                handle = await asyncio.to_thread(
+                                    aligner.load_waveform, audio_path, languages
+                                )
+                            except aligner.AlignerUnavailable as e:
+                                raise aligner.AlignerUnavailable(
+                                    f"aligner unavailable: {e}"
+                                ) from e
                     # Short-lived session per window: apply mutations and
                     # realign words, then release the lock before re-embedding.
                     def _apply(window_=refined_window) -> list[int]:
@@ -898,46 +945,47 @@ async def _run_refine_job(
                                 .all()
                             )
                             by_id = {int(c.id): c for c in fresh}
-                            for snap in window_:
-                                orm = by_id.get(snap.id)
-                                if orm is None:
-                                    continue
-                                has_words = bool(
-                                    _load_words_in_range(
-                                        session,
-                                        orm.file_id,
-                                        orm.timestamp_start,
-                                        orm.timestamp_end,
-                                    )
-                                )
-                                if has_words:
-                                    aligned = realign_words_for_chunk(
-                                        session,
-                                        orm.file_id,
-                                        orm.timestamp_start,
-                                        orm.timestamp_end,
-                                        snap.text,
-                                        waveform=waveform,
-                                    )
-                                    if aligned <= 0:
-                                        aligner_skipped_total += 1
+                            with aligner.window_budget():
+                                for snap in window_:
+                                    orm = by_id.get(snap.id)
+                                    if orm is None:
                                         continue
-                                    aligned_total += 1
-                                if snapshot is not None:
-                                    # First chunk this run actually applies:
-                                    # the original is still the pre-run state.
-                                    extraction.store_original_if_absent(
-                                        session,
-                                        file_id,
-                                        extraction.KIND_TRANSCRIPT,
-                                        "refine",
-                                        snapshot=snapshot,
+                                    has_words = bool(
+                                        _load_words_in_range(
+                                            session,
+                                            orm.file_id,
+                                            orm.timestamp_start,
+                                            orm.timestamp_end,
+                                        )
                                     )
-                                    snapshot = None
-                                orm.text = snap.text
-                                orm.text_refined_at = snap.text_refined_at
-                                orm.refined_model = snap.refined_model
-                                applied_ids.append(int(orm.id))
+                                    if has_words:
+                                        aligned = realign_words_for_chunk(
+                                            session,
+                                            orm.file_id,
+                                            orm.timestamp_start,
+                                            orm.timestamp_end,
+                                            snap.text,
+                                            waveform=handle,
+                                        )
+                                        if aligned <= 0:
+                                            aligner_skipped_total += 1
+                                            continue
+                                        aligned_total += 1
+                                    if snapshot is not None:
+                                        # First chunk this run actually applies:
+                                        # the original is still the pre-run state.
+                                        extraction.store_original_if_absent(
+                                            session,
+                                            file_id,
+                                            extraction.KIND_TRANSCRIPT,
+                                            "refine",
+                                            snapshot=snapshot,
+                                        )
+                                        snapshot = None
+                                    orm.text = snap.text
+                                    orm.text_refined_at = snap.text_refined_at
+                                    orm.refined_model = snap.refined_model
+                                    applied_ids.append(int(orm.id))
                             if applied_ids:
                                 _reindex_keywords(session, file_id)
                                 mark_idf_terms_stale(session, file_id)

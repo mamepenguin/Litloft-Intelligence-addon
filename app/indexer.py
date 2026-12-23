@@ -77,6 +77,7 @@ from app.workers.frame_ocr import (
 )
 from app.workers.frame_scan import index_frame_scan
 from app.workers.page_ocr import index_page_ocr
+from app.workers import aligner
 from app.workers import blip
 from app.workers import loft_media
 from app.workers.ocr import (
@@ -2583,6 +2584,7 @@ class IndexManager:
                 await asyncio.sleep(60)
                 check_whisper_idle_unload()
                 check_blip_idle_unload()
+                aligner.check_idle_unload()
                 check_clip_concepts_idle_unload()
                 check_haas_idle_unload()
                 check_ocr_idle_unload()

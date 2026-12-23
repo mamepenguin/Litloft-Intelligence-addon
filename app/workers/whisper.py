@@ -207,7 +207,11 @@ def _ensure_loaded() -> tuple[object, object | None]:
             return _model, _batched_pipeline
 
         try:
-            from faster_whisper import BatchedInferencePipeline, WhisperModel
+            from app.workers import ml_imports
+
+            faster_whisper = ml_imports.import_faster_whisper()
+            BatchedInferencePipeline = faster_whisper.BatchedInferencePipeline
+            WhisperModel = faster_whisper.WhisperModel
 
             model_size = _resolve_model_size(settings.models.whisper)
             cache_dir = str(settings.model_cache_dir)
@@ -334,9 +338,10 @@ def _decode_detection_sample(file_path: str, sampling_rate: int) -> np.ndarray:
 
 def _speech_seconds(audio: np.ndarray, sampling_rate: int) -> float:
     """Total length of the speech Silero VAD finds in ``audio``."""
-    from faster_whisper.vad import get_speech_timestamps
+    from app.workers import ml_imports
 
-    chunks = get_speech_timestamps(audio, sampling_rate=sampling_rate)
+    vad = ml_imports.import_faster_whisper("vad")
+    chunks = vad.get_speech_timestamps(audio, sampling_rate=sampling_rate)
     return sum(c["end"] - c["start"] for c in chunks) / sampling_rate
 
 

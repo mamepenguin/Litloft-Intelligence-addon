@@ -216,11 +216,38 @@ def process_item(item_id: int) -> None:
             _process_restore(data)
         elif data["item_type"] == "rebuild":
             _process_rebuild(data)
+    except aligner.AlignerUnavailable as exc:
+        if aligner.is_closed():
+            return
+        if int(data.get("attempts") or 0) >= 6:
+            _exhaust_unavailable(data)
+            _drop(item_id)
+            return
+        logger.warning(
+            "follow-up alignment unavailable for %s: %s",
+            data["file_id"],
+            exc,
+        )
+        _record_failure(data)
+        return
     except Exception:
         logger.exception("follow-up work failed for %s", data["file_id"])
         _record_failure(data)
         return
     _drop(item_id)
+
+
+def _exhaust_unavailable(data: dict[str, Any]) -> None:
+    with database.get_search_db() as session:
+        chunk = (
+            session.query(TranscriptChunk)
+            .filter_by(file_id=data["file_id"], chunk_index=data["chunk_index"])
+            .first()
+        )
+        if chunk is None or chunk.text != data.get("expected_text"):
+            return
+        chunk.words_pending = False
+        chunk.words_pending_attempts = 0
 
 
 def _record_failure(data: dict[str, Any]) -> None:
@@ -345,6 +372,10 @@ def _realign_utterance(
     outcome, units = aligner.align_span(
         data["file_path"], start, end, text, language
     )
+    if outcome == "unavailable":
+        raise aligner.AlignerUnavailable(
+            f"alignment helper unavailable for chunk {data['chunk_index']}"
+        )
     if outcome in ("load_failed", "unreachable"):
         retry = False
         with database.get_search_db() as session:

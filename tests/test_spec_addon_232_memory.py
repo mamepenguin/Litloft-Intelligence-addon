@@ -7,7 +7,6 @@ previous commit and must keep passing."""
 from __future__ import annotations
 
 import logging
-from unittest.mock import MagicMock
 
 import app.utils.memory as memory
 from tests.spec_addon_232_doubles import trace  # noqa: F401 - fixture
@@ -85,18 +84,16 @@ def test_spec_addon_232_i8_whisper_unload_model_collects_then_trims(trace, monke
     assert trace.names == ["gc", "trim"]
 
 
-def test_spec_addon_232_i8_aligner_release_job_collects_then_trims_when_it_frees_models(trace):  # noqa: F811
+def test_spec_addon_232_revises_i8_aligner_release_job_runs_no_gc_collect_and_no_malloc_trim(trace):  # noqa: F811
     from app.workers import aligner
 
     aligner.release_all()
-    aligner._align_models["ja"] = (MagicMock(), MagicMock())
     aligner.acquire_job()
     trace.events.clear()
 
     aligner.release_job()
 
-    assert aligner._align_models == {}
-    assert trace.names == ["gc", "trim"]
+    assert trace.names == []
 
 
 def test_spec_addon_232_i8_haas_local_release_recognizer_collects_then_trims(trace, monkeypatch):  # noqa: F811
